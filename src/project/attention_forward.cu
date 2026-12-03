@@ -8,14 +8,54 @@
 // This is the centerpiece kernel of the project
 
 #include <cuda_runtime.h>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include "project.h"
 
-#define MAX_T 256  // must be >= the T used at launch; bump if you need a longer sequence
+#define MAX_T 256
 
-__global__ static void attention_forward_kernel(float* out, const float* q, const float* k,
-                                           const float* v, int B, int T, int NH, int HS) {
+__global__ static void attention_forward_kernel(float* out, const float* q, const float* k, const float* v, int B, int T, int NH, int HS) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * NH * T) return;
+    
+    const int t = idx % T;
+    const int h = (idx / T) % NH;
+    const int b = idx / (T * NH);
+
+    const int C = NH * HS;
+    const float scale = 1.0f / sqrtf(static_cast<float>(HS));
+
+    const float* qt = q + (static_cast<size_t>(b) * T + t) * C + static_cast<size_t>(h) * HS;
+
+    float scores[MAX_T];
+
+    float max_score = -1e30f;
+    for (int t2 = 0; t2 <= t; t2++) {
+        const float* kt2 = k + (static_cast<size_t>(b) * T + t2) * C + static_cast<size_t>(h) * HS;
+        float dot = 0.0f;
+        for (int s = 0; s < HS; s++) dot += qt[s] * kt2[s];
+        dot *= scale;
+        scores[t2] = dot;
+        if (dot > max_score) max_score = dot;
+    }
+
+    float sum = 0.0f;
+    for (int t2 = 0; t2 <= t; t2++) {
+        const float e = expf(scores[t2] - max_score);
+        scores[t2] = e;
+        sum += e;
+    }
+
+    for (int t2 = 0; t2 <= t; t2++) scores[t2] /= sum;
+
+    float* ot = out + (static_cast<size_t>(b) * T + t) * C + static_cast<size_t>(h) * HS;
+    for (int s = 0; s < HS; s++) ot[s] = 0.0f;
+    for (int t2 = 0; t2 <= t; t2++) {
+        const float* vt2 = v + (static_cast<size_t>(b) * T + t2) * C + static_cast<size_t>(h) * HS;
+        const float w = scores[t2];
+        for (int s = 0; s < HS; s++) ot[s] += w * vt2[s];
+    }
 }
 
 
