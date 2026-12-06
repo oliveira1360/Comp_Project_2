@@ -1,3 +1,5 @@
 /cmake-build-*
 /bin/*
 .idea/
+.agents
+/slides/
