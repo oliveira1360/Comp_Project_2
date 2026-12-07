@@ -4,9 +4,37 @@
 #include <iostream>
 #include "project.h"
 
-__global__ static void gelu_forward_kernel(float* out, const float* inp, int N) {
-
+__device__ static float gelu(float x) {
+    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
 }
+
+
+__global__ static void gelu_forward_kernel(float* out, const float* inp, int N) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    out[i] = gelu(inp[i]);
+}
+
+
+__global__ static void gelu_forward_kernel_v2(float* out, const float* inp, int N) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;   // index in float4 units
+    const int n4 = N / 4;                                  // number of complete float4s
+
+    if (i < n4) {
+        const float4 x = reinterpret_cast<const float4*>(inp)[i];   // one 16-byte load
+        float4 y;
+        y.x = gelu(x.x);
+        y.y = gelu(x.y);
+        y.z = gelu(x.z);
+        y.w = gelu(x.w);
+        reinterpret_cast<float4*>(out)[i] = y;                      // one 16-byte store
+    }
+
+    // Tail: the last N % 4 elements do not fill a float4; the first threads handle them one by one.
+    const int tail = n4 * 4 + i;
+    if (i < N % 4) out[tail] = gelu(inp[tail]);
+}
+
 
 void gelu_forward(const int version, float* d_out, const float* d_inp, const int N) {
     constexpr int block = 256; // TODO: test with other values
@@ -16,6 +44,12 @@ void gelu_forward(const int version, float* d_out, const float* d_inp, const int
         case 1:
             gelu_forward_kernel<<<grid, block>>>(d_out, d_inp, N);
             break;
+        case 2: {
+            const int threads = (N + 3) / 4;                   // one thread per float4 (rounded up)
+            const int grid = (threads + block - 1) / block;
+            gelu_forward_kernel_v2<<<grid, block>>>(d_out, d_inp, N);
+            break;
+        }
 
         default:
             std::cerr << "Unknown version number " << version << std::endl;
@@ -23,3 +57,5 @@ void gelu_forward(const int version, float* d_out, const float* d_inp, const int
     }
     CUDA_CHECK(cudaGetLastError());
 }
+
+
