@@ -1,5 +1,8 @@
 /cmake-build-*
+/build-check/
+/build-release/
 /bin/*
+/results/
 .idea/
 .agents
 /slides/
