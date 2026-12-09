@@ -96,5 +96,9 @@ void run_gpu_v0_base(int version, const Params &h, float *out);
 void run_gpu_v1_async_copy(int version, const Params &h, float *out);
 void run_gpu_v2_qkv_streams(int version, const Params &h, float *out);
 void run_gpu_v3_fused(int version, const Params &h, float *out);
+void run_gpu_v4_mem_reuse(int version, const Params &h, float *out);
+void run_gpu_v5_strided_qkv(int version, const Params &h, float *out);
+void run_gpu_v6_cuda_graph(int version, const Params &h, float *out);
+void run_gpu_v7_batch_streams(int version, const Params &h, float *out);
 
 #endif // COMPAR2627_PIPELINE_COMMON_H

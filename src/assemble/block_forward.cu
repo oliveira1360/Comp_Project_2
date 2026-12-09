@@ -19,6 +19,10 @@
 //                       1 = async_copy (3 non-blocking streams + cudaMemcpy2DAsync)
 //                       2 = qkv_streams (3 concurrent Q/K/V cuBLAS GEMMs, zero copies)
 //                       3 = fused (V2 + fused Res1+LN2 kernel + in-place GELU)
+//                       4 = mem_reuse (V3 + ping-pong buffers ~10 MB + GELU V2 float4)
+//                       5 = strided_qkv (1 big QKV GEMM + strided attention, 0 copies)
+//                       6 = cuda_graph (V5 captured into a CUDA Graph on non-blocking stream)
+//                       7 = batch_streams (B=8 split into 2 non-blocking streams of B=4)
 
 #include <algorithm>
 #include <chrono>
@@ -123,7 +127,9 @@ static void cpu_forward(const Params &h, float *out) {
 
 static void usage(const char *prog) {
     std::cerr << "Usage: " << prog << " [kernel_version] [gpu|cpu] [pipeline_version]" << std::endl;
-    std::cerr << "  pipeline_version: 0=base (default), 1=async_copy, 2=qkv_streams, 3=fused" << std::endl;
+    std::cerr << "  pipeline_version: 0=base (default), 1=async_copy, 2=qkv_streams, 3=fused,\n"
+              << "                    4=mem_reuse, 5=strided_qkv, 6=cuda_graph, 7=batch_streams"
+              << std::endl;
     std::exit(1);
 }
 
@@ -162,6 +168,18 @@ int main(int argc, char **argv) {
                 break;
             case 3:
                 run_gpu_v3_fused(version, h, gpu_out);
+                break;
+            case 4:
+                run_gpu_v4_mem_reuse(version, h, gpu_out);
+                break;
+            case 5:
+                run_gpu_v5_strided_qkv(version, h, gpu_out);
+                break;
+            case 6:
+                run_gpu_v6_cuda_graph(version, h, gpu_out);
+                break;
+            case 7:
+                run_gpu_v7_batch_streams(version, h, gpu_out);
                 break;
             default:
                 std::cerr << "Unknown pipeline version " << pipeline_version << std::endl;

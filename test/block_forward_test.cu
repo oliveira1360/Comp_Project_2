@@ -1,5 +1,5 @@
 // Google Test suite for end-to-end validation of all GPU pipeline versions
-// (V0..V3) in src/assemble/block_forward/ against the CPU reference chain.
+// (V0..V7) in src/assemble/block_forward/ against the CPU reference chain.
 //
 // Each test case is self-contained (fixed seed 1234) so individual versions
 // can be run in isolation via --gtest_filter='*V2*'.
@@ -150,4 +150,24 @@ TEST(BlockForward, V2_QkvStreams) {
 // V3: V2 + fused Res1+LN2 kernel + in-place GELU (no b.gelu_out).
 TEST(BlockForward, V3_Fused) {
     run_pipeline_test(run_gpu_v3_fused, 1, "block_forward V3 (fused)");
+}
+
+// V4: V3 + aggressive ping-pong buffer reuse (~10 MB) + vectorized GELU V2.
+TEST(BlockForward, V4_MemReuse) {
+    run_pipeline_test(run_gpu_v4_mem_reuse, 1, "block_forward V4 (mem_reuse)");
+}
+
+// V5: single large QKV GEMM + strided attention (0 copies, 5 buffers ~10 MB).
+TEST(BlockForward, V5_StridedQkv) {
+    run_pipeline_test(run_gpu_v5_strided_qkv, 1, "block_forward V5 (strided_qkv)");
+}
+
+// V6: V5 captured into a CUDA Graph on a non-blocking stream (1 CPU launch/pass).
+TEST(BlockForward, V6_CudaGraph) {
+    run_pipeline_test(run_gpu_v6_cuda_graph, 1, "block_forward V6 (cuda_graph)");
+}
+
+// V7: batch pipelining splitting B=8 into 2 non-blocking streams of B=4.
+TEST(BlockForward, V7_BatchStreams) {
+    run_pipeline_test(run_gpu_v7_batch_streams, 1, "block_forward V7 (batch_streams)");
 }

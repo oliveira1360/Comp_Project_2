@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Automated correctness check, Release benchmark, and nvprof profiling script
-# for block_forward pipeline versions (V0..V3).
+# for block_forward pipeline versions (V0..V7).
 #
 # Usage:
-#   ./scripts/bench_pipeline.sh [--kernel-version N] [--runs R] [--skip-nvprof] [--only-check]
+#   ./scripts/bench_pipeline.sh [--kernel-version N] [--runs R] [--skip-nvprof] [--skip-metrics] [--nvvp] [--only-check]
 #
 # Examples:
-#   ./scripts/bench_pipeline.sh                          # kernel v1, 3 runs, with nvprof
-#   ./scripts/bench_pipeline.sh --runs 5 --skip-nvprof   # faster timing-only sweep
-#   ./scripts/bench_pipeline.sh --only-check             # build with -DCHECK and validate only
+#   ./scripts/bench_pipeline.sh                           # kernel v1, 3 runs, summary + trace + metrics
+#   ./scripts/bench_pipeline.sh --runs 5 --skip-nvprof    # faster timing-only sweep
+#   ./scripts/bench_pipeline.sh --nvvp                    # also export .nvvp timeline files
+#   ./scripts/bench_pipeline.sh --only-check              # build with -DCHECK and validate only
 
 # Exit immediately on command failure (-e), undefined variable (-u), or pipe error.
 set -euo pipefail
@@ -24,9 +25,22 @@ cd "${ROOT_DIR}"
 KERNEL_VER=1
 RUNS=3
 RUN_NVPROF=1
+RUN_METRICS=1
+RUN_NVVP=0
 ONLY_CHECK=0
-PIPELINES=(0 1 2 3)
-PIPELINE_NAMES=("v0-base" "v1-async_copy" "v2-qkv_streams" "v3-fused")
+PIPELINES=(0 1 2 3 4 5 6 7)
+PIPELINE_NAMES=(
+    "v0-base"
+    "v1-async_copy"
+    "v2-qkv_streams"
+    "v3-fused"
+    "v4-mem_reuse"
+    "v5-strided_qkv"
+    "v6-cuda_graph"
+    "v7-batch_streams"
+)
+# Hardware efficiency metrics recommended in README.md + DRAM bandwidth metrics.
+NVPROF_METRICS="achieved_occupancy,gld_efficiency,gst_efficiency,dram_utilization,dram_read_throughput,dram_write_throughput"
 
 # Parse optional command-line flags.
 while [[ $# -gt 0 ]]; do
@@ -34,9 +48,11 @@ while [[ $# -gt 0 ]]; do
         --kernel-version|-k) KERNEL_VER="$2"; shift 2 ;;
         --runs|-r)           RUNS="$2"; shift 2 ;;
         --skip-nvprof)       RUN_NVPROF=0; shift ;;
+        --skip-metrics)      RUN_METRICS=0; shift ;;
+        --nvvp)              RUN_NVVP=1; shift ;;
         --only-check)        ONLY_CHECK=1; shift ;;
         --help|-h)
-            sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -152,13 +168,13 @@ for idx in "${!PIPELINES[@]}"; do
 done
 
 # ----------------------------------------------------------------------
-# Stage 3: nvprof profiling (per-kernel breakdown + GPU timeline trace)
+# Stage 3: nvprof profiling (summary + GPU trace + hardware metrics + optional .nvvp)
 # Runs only when nvprof is available in PATH and --skip-nvprof was not set.
 # ----------------------------------------------------------------------
 if [[ "${RUN_NVPROF}" -eq 1 ]]; then
     echo ""
     if command -v nvprof >/dev/null 2>&1; then
-        echo "=== [3/3] Collecting nvprof summaries and GPU traces ==="
+        echo "=== [3/3] Collecting nvprof summaries, GPU traces, and hardware metrics ==="
         for idx in "${!PIPELINES[@]}"; do
             pv="${PIPELINES[$idx]}"
             name="${PIPELINE_NAMES[$idx]}"
@@ -168,6 +184,17 @@ if [[ "${RUN_NVPROF}" -eq 1 ]]; then
             # Detailed timeline trace (Start, Duration, Stream ID) to verify stream overlap.
             nvprof --print-gpu-trace --log-file "${OUT_DIR}/nvprof_trace_v${pv}_${name}.txt" \
                    ./bin/block_forward "${KERNEL_VER}" gpu "${pv}" >/dev/null
+            # Hardware efficiency metrics (occupancy, coalescing, DRAM utilization/throughput).
+            if [[ "${RUN_METRICS}" -eq 1 ]]; then
+                nvprof --metrics "${NVPROF_METRICS}" \
+                       --log-file "${OUT_DIR}/nvprof_metrics_v${pv}_${name}.txt" \
+                       ./bin/block_forward "${KERNEL_VER}" gpu "${pv}" >/dev/null
+            fi
+            # Optional binary timeline file for graphical inspection in NVIDIA Visual Profiler (nvvp).
+            if [[ "${RUN_NVVP}" -eq 1 ]]; then
+                nvprof -o "${OUT_DIR}/timeline_v${pv}_${name}.nvvp" \
+                       ./bin/block_forward "${KERNEL_VER}" gpu "${pv}" >/dev/null
+            fi
             echo "  Saved nvprof logs for V${pv} (${name})"
         done
     else
