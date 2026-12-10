@@ -1,4 +1,9 @@
 /cmake-build-*
+/build-check/
+/build-release/
 /bin/*
+/results/
 .idea/
 /build/
+.agents
+/slides/

@@ -5,7 +5,10 @@
 #include "project.h"
 
 __global__ static void residual_forward_kernel(float* out, const float* a, const float* b, int N) {
-
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < N) {
+        out[idx] = a[idx] + b[idx];
+    }
 }
 
 

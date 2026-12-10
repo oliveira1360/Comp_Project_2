@@ -69,6 +69,14 @@ set(KERNEL_SRCS
 
 add_executable(block_forward
         src/assemble/block_forward.cu
+        src/assemble/block_forward/pipeline_v0_base.cu
+        src/assemble/block_forward/pipeline_v1_async_copy.cu
+        src/assemble/block_forward/pipeline_v2_qkv_streams.cu
+        src/assemble/block_forward/pipeline_v3_fused.cu
+        src/assemble/block_forward/pipeline_v4_mem_reuse.cu
+        src/assemble/block_forward/pipeline_v5_strided_qkv.cu
+        src/assemble/block_forward/pipeline_v6_cuda_graph.cu
+        src/assemble/block_forward/pipeline_v7_batch_streams.cu
         src/assemble/linear_forward.cu
         src/reference/reference.cpp
         src/common/rng.cpp
