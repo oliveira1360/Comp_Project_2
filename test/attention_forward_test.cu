@@ -61,3 +61,8 @@ TEST(AttentionForward, V1) {
     constexpr auto version = 1;
     attention_forward_test(version);
 }
+
+TEST(AttentionForward, V2) {
+    constexpr auto version = 2;
+    attention_forward_test(version);
+}

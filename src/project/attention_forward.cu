@@ -59,6 +59,109 @@ __global__ static void attention_forward_kernel(float* out, const float* q, cons
 }
 
 
+// ---------------------------------------------------------------------------
+// V2: shared-memory tiling + one warp per query + online softmax.
+//
+// Grid:  (ceil(T / V2_TQ), NH, B)  -> one block per group of V2_TQ queries of one (b, h).
+// Block: V2_TQ warps               -> warp w handles query t = blockIdx.x * V2_TQ + w.
+//
+// The block walks over the keys in tiles of V2_TK (= 32, one key per lane).
+// Each K/V tile is loaded ONCE from global memory into shared memory and then
+// reused by all V2_TQ queries of the block (V1 re-reads K and V from global
+// memory for every single query).
+//
+// Inside a tile, lane j computes the score of key (k0 + j); the warp then
+// updates a running max / running sum ("online softmax"), so no scores[T]
+// array is needed and K/V are read only once per tile. Each lane owns
+// HS / 32 output dimensions (s = lane, lane + 32, ...).
+// ---------------------------------------------------------------------------
+constexpr int V2_TQ = 8;      // queries (= warps) per block
+constexpr int V2_TK = 32;     // keys per shared-memory tile (one per lane)
+constexpr int V2_MAX_HS = 128;
+
+__global__ static void attention_forward_kernel_v2(float* out, const float* q, const float* k, const float* v,
+                                                   int B, int T, int NH, int HS) {
+    extern __shared__ float smem[];
+    const int ks = HS + 1;                 // +1 padding: lanes read different K rows -> no bank conflicts
+    float* sK = smem;                      // [V2_TK][HS + 1]
+    float* sV = sK + V2_TK * ks;           // [V2_TK][HS + 1]
+    float* sQ = sV + V2_TK * ks;           // [V2_TQ][HS]
+
+    const int b = blockIdx.z;
+    const int h = blockIdx.y;
+    const int q0 = blockIdx.x * V2_TQ;
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int t = q0 + warp;               // this warp's query
+    const int C = NH * HS;
+    const int nd = HS / 32;                // output dims per lane
+    const float scale = 1.0f / sqrtf(static_cast<float>(HS));
+
+    const size_t head_off = static_cast<size_t>(h) * HS;
+
+    // Load the block's queries into shared memory (coalesced).
+    for (int i = threadIdx.x; i < V2_TQ * HS; i += blockDim.x) {
+        const int row = i / HS, col = i % HS;
+        const int tq = q0 + row;
+        sQ[i] = (tq < T) ? q[(static_cast<size_t>(b) * T + tq) * C + head_off + col] : 0.0f;
+    }
+
+    float m = -INFINITY;                   // running max of the scores
+    float l = 0.0f;                        // running sum of exp(score - m)
+    float acc[V2_MAX_HS / 32] = {0.0f};    // running weighted sum of V (this lane's dims)
+
+    // Causal: the last query of the block only needs keys 0 .. last_key.
+    const int last_key = min(q0 + V2_TQ - 1, T - 1);
+
+    for (int k0 = 0; k0 <= last_key; k0 += V2_TK) {
+        __syncthreads();                   // previous tile no longer in use
+        for (int i = threadIdx.x; i < V2_TK * HS; i += blockDim.x) {
+            const int row = i / HS, col = i % HS;
+            const int key = k0 + row;
+            const size_t g = (static_cast<size_t>(b) * T + key) * C + head_off + col;
+            sK[row * ks + col] = (key < T) ? k[g] : 0.0f;
+            sV[row * ks + col] = (key < T) ? v[g] : 0.0f;
+        }
+        __syncthreads();
+
+        if (t >= T || k0 > t) continue;    // warp-uniform: nothing to do for this query in this tile
+
+        // 1. Score of key (k0 + lane).
+        const int key = k0 + lane;
+        float score = -INFINITY;
+        if (key <= t) {
+            float dot = 0.0f;
+            for (int s = 0; s < HS; s++) dot += sQ[warp * HS + s] * sK[lane * ks + s];
+            score = dot * scale;
+        }
+
+        // 2. Online softmax update.
+        float tile_max = score;
+        for (int off = 16; off > 0; off >>= 1) tile_max = fmaxf(tile_max, __shfl_xor_sync(0xffffffff, tile_max, off));
+        const float m_new = fmaxf(m, tile_max);
+        const float corr = expf(m - m_new);            // rescales what was accumulated so far
+        const float p = (key <= t) ? expf(score - m_new) : 0.0f;
+        float p_sum = p;
+        for (int off = 16; off > 0; off >>= 1) p_sum += __shfl_xor_sync(0xffffffff, p_sum, off);
+        l = l * corr + p_sum;
+        for (int i = 0; i < nd; i++) acc[i] *= corr;
+
+        // 3. acc += p_j * V[j] for every valid key j of the tile.
+        const int n_valid = min(V2_TK, t - k0 + 1);
+        for (int j = 0; j < n_valid; j++) {
+            const float pj = __shfl_sync(0xffffffff, p, j);
+            for (int i = 0; i < nd; i++) acc[i] += pj * sV[j * ks + lane + 32 * i];
+        }
+        m = m_new;
+    }
+
+    if (t < T) {
+        float* ot = out + (static_cast<size_t>(b) * T + t) * C + head_off;
+        for (int i = 0; i < nd; i++) ot[lane + 32 * i] = acc[i] / l;
+    }
+}
+
+
 void attention_forward(const int version, float* d_out, const float* d_q, const float* d_k,
                         const float* d_v, const int B, const int T, const int NH, const int HS) {
     if (T > MAX_T) {
@@ -74,6 +177,18 @@ void attention_forward(const int version, float* d_out, const float* d_q, const 
         case 1:
             attention_forward_kernel<<<grid, block>>>(d_out, d_q, d_k, d_v, B, T, NH, HS);
             break;
+
+        case 2: {
+            if (HS % 32 != 0 || HS > V2_MAX_HS) {
+                std::cerr << "attention_forward v2: HS must be a multiple of 32 and <= " << V2_MAX_HS << std::endl;
+                std::exit(1);
+            }
+            const dim3 grid2((T + V2_TQ - 1) / V2_TQ, NH, B);
+            const int block2 = V2_TQ * 32;
+            const size_t smem = (2 * V2_TK * (HS + 1) + V2_TQ * HS) * sizeof(float);
+            attention_forward_kernel_v2<<<grid2, block2, smem>>>(d_out, d_q, d_k, d_v, B, T, NH, HS);
+            break;
+        }
 
         default:
             std::cerr << "Unknown version number " << version << std::endl;
