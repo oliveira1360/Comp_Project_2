@@ -20,8 +20,8 @@ namespace {
 // compounds slightly across the ~11 chained transformer operations).
 static constexpr float PIPELINE_TOL = 2e-2f;
 
-// Function pointer type matching run_gpu_v0_base .. run_gpu_v3_fused.
-using PipelineFn = void (*)(int, const Params &, float *);
+// Function pointer type matching run_gpu_v0_base .. run_gpu_v7_batch_streams.
+using PipelineFn = void (*)(int, AttentionKernel, const Params &, float *);
 
 // Allocate and fill synthetic host input and weights with the same ranges used
 // by src/assemble/block_forward.cu.
@@ -106,9 +106,16 @@ static void cpu_forward_test(const Params &h, float *out) {
     for (float *p : all) std::free(p);
 }
 
-// Runs a single pipeline version against the CPU reference oracle and asserts
-// numerical equivalence via check_tensor().
-static void run_pipeline_test(PipelineFn fn, int kernel_version, const char *label) {
+/**
+ * Runs one pipeline version against the CPU reference oracle and asserts
+ * numerical equivalence via check_tensor().
+ *
+ * @param fn             pipeline entry point (run_gpu_v0_base .. run_gpu_v7_batch_streams)
+ * @param kernel_version version passed to the non-attention kernels
+ * @param attention      attention kernel used inside the pipeline
+ * @param label          name printed by check_tensor()
+ */
+static void run_pipeline_test(PipelineFn fn, int kernel_version, AttentionKernel attention, const char *label) {
     // Use the exact same fixed seed as block_forward.cu for reproducible inputs.
     std::srand(1234); // NOLINT(cert-msc51-cpp)
     Params h = make_host_params_test();
@@ -118,7 +125,7 @@ static void run_pipeline_test(PipelineFn fn, int kernel_version, const char *lab
     float *h_ref_out = host_alloc(ROWS * C);
 
     // Execute selected GPU pipeline version (also prints ms/forward pass).
-    fn(kernel_version, h, h_gpu_out);
+    fn(kernel_version, attention, h, h_gpu_out);
 
     // Compute CPU oracle output and verify within end-to-end tolerance.
     cpu_forward_test(h, h_ref_out);
@@ -134,40 +141,82 @@ static void run_pipeline_test(PipelineFn fn, int kernel_version, const char *lab
 
 // V0: sequential Stream 0 baseline.
 TEST(BlockForward, V0_Base) {
-    run_pipeline_test(run_gpu_v0_base, 1, "block_forward V0 (base)");
+    run_pipeline_test(run_gpu_v0_base, 1, AttentionKernel::Naive, "block_forward V0 (base)");
 }
 
 // V1: async D2D Q/K/V split across 3 non-blocking streams with events.
 TEST(BlockForward, V1_AsyncCopy) {
-    run_pipeline_test(run_gpu_v1_async_copy, 1, "block_forward V1 (async_copy)");
+    run_pipeline_test(run_gpu_v1_async_copy, 1, AttentionKernel::Naive, "block_forward V1 (async_copy)");
 }
 
 // V2: 3 concurrent Q/K/V cuBLAS GEMMs (zero D2D copies, no b.qkv).
 TEST(BlockForward, V2_QkvStreams) {
-    run_pipeline_test(run_gpu_v2_qkv_streams, 1, "block_forward V2 (qkv_streams)");
+    run_pipeline_test(run_gpu_v2_qkv_streams, 1, AttentionKernel::Naive, "block_forward V2 (qkv_streams)");
 }
 
 // V3: V2 + fused Res1+LN2 kernel + in-place GELU (no b.gelu_out).
 TEST(BlockForward, V3_Fused) {
-    run_pipeline_test(run_gpu_v3_fused, 1, "block_forward V3 (fused)");
+    run_pipeline_test(run_gpu_v3_fused, 1, AttentionKernel::Naive, "block_forward V3 (fused)");
 }
 
 // V4: V3 + aggressive ping-pong buffer reuse (~10 MB) + vectorized GELU V2.
 TEST(BlockForward, V4_MemReuse) {
-    run_pipeline_test(run_gpu_v4_mem_reuse, 1, "block_forward V4 (mem_reuse)");
+    run_pipeline_test(run_gpu_v4_mem_reuse, 1, AttentionKernel::Naive, "block_forward V4 (mem_reuse)");
 }
 
 // V5: single large QKV GEMM + strided attention (0 copies, 5 buffers ~10 MB).
 TEST(BlockForward, V5_StridedQkv) {
-    run_pipeline_test(run_gpu_v5_strided_qkv, 1, "block_forward V5 (strided_qkv)");
+    run_pipeline_test(run_gpu_v5_strided_qkv, 1, AttentionKernel::Naive, "block_forward V5 (strided_qkv)");
 }
 
 // V6: V5 captured into a CUDA Graph on a non-blocking stream (1 CPU launch/pass).
 TEST(BlockForward, V6_CudaGraph) {
-    run_pipeline_test(run_gpu_v6_cuda_graph, 1, "block_forward V6 (cuda_graph)");
+    run_pipeline_test(run_gpu_v6_cuda_graph, 1, AttentionKernel::Naive, "block_forward V6 (cuda_graph)");
 }
 
 // V7: batch pipelining splitting B=8 into 2 non-blocking streams of B=4.
 TEST(BlockForward, V7_BatchStreams) {
-    run_pipeline_test(run_gpu_v7_batch_streams, 1, "block_forward V7 (batch_streams)");
+    run_pipeline_test(run_gpu_v7_batch_streams, 1, AttentionKernel::Naive, "block_forward V7 (batch_streams)");
+}
+
+// ---------------------------------------------------------------------------
+// Same eight pipelines with the shared-memory tiled attention kernel
+// (AttentionKernel::Tiled). Scenario: identical inputs and tolerance as the
+// tests above, so any difference in the output can only come from the
+// attention kernel. V0-V4 call it through attention_forward() on separate
+// Q/K/V buffers; V5-V7 call attention_forward_v2() directly on the interleaved
+// QKV buffer (row stride 3*C), V6 inside a CUDA Graph capture and V7 on two
+// concurrent streams over half of the batch each.
+// ---------------------------------------------------------------------------
+
+TEST(BlockForward, V0_Base_AttnV2) {
+    run_pipeline_test(run_gpu_v0_base, 1, AttentionKernel::Tiled, "block_forward V0 (base) + attn V2");
+}
+
+TEST(BlockForward, V1_AsyncCopy_AttnV2) {
+    run_pipeline_test(run_gpu_v1_async_copy, 1, AttentionKernel::Tiled, "block_forward V1 (async_copy) + attn V2");
+}
+
+TEST(BlockForward, V2_QkvStreams_AttnV2) {
+    run_pipeline_test(run_gpu_v2_qkv_streams, 1, AttentionKernel::Tiled, "block_forward V2 (qkv_streams) + attn V2");
+}
+
+TEST(BlockForward, V3_Fused_AttnV2) {
+    run_pipeline_test(run_gpu_v3_fused, 1, AttentionKernel::Tiled, "block_forward V3 (fused) + attn V2");
+}
+
+TEST(BlockForward, V4_MemReuse_AttnV2) {
+    run_pipeline_test(run_gpu_v4_mem_reuse, 1, AttentionKernel::Tiled, "block_forward V4 (mem_reuse) + attn V2");
+}
+
+TEST(BlockForward, V5_StridedQkv_AttnV2) {
+    run_pipeline_test(run_gpu_v5_strided_qkv, 1, AttentionKernel::Tiled, "block_forward V5 (strided_qkv) + attn V2");
+}
+
+TEST(BlockForward, V6_CudaGraph_AttnV2) {
+    run_pipeline_test(run_gpu_v6_cuda_graph, 1, AttentionKernel::Tiled, "block_forward V6 (cuda_graph) + attn V2");
+}
+
+TEST(BlockForward, V7_BatchStreams_AttnV2) {
+    run_pipeline_test(run_gpu_v7_batch_streams, 1, AttentionKernel::Tiled, "block_forward V7 (batch_streams) + attn V2");
 }

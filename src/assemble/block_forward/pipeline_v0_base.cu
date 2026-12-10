@@ -51,7 +51,7 @@ static void free_gpu_buffers_v0(const GpuBuffersV0 &b) {
 
 // Enqueues one full transformer block forward pass on Stream 0.
 // Does not synchronize: callers must synchronize before reading b.resid2.
-static void gpu_forward_v0(int version, cublasHandle_t cublas,
+static void gpu_forward_v0(int version, AttentionKernel attention, cublasHandle_t cublas,
                            const Params &d, const GpuBuffersV0 &b) {
     // 1. Pre-attention LayerNorm and fused QKV linear projection [ROWS, 3*C].
     layernorm_forward(version, b.ln1_out, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
@@ -67,7 +67,7 @@ static void gpu_forward_v0(int version, cublasHandle_t cublas,
                             C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice));
 
     // 3. Causal multi-head self-attention, output projection, and residual add.
-    attention_forward(version, b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
+    attention_forward(static_cast<int>(attention), b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
     linear_forward_cublas(cublas, b.attn_proj_out, b.attn_out, d.attn_proj_w, ROWS, C, C);
     residual_forward(version, b.resid1, d.x, b.attn_proj_out, ROWS * C);
 
@@ -81,7 +81,7 @@ static void gpu_forward_v0(int version, cublasHandle_t cublas,
 
 } // namespace
 
-void run_gpu_v0_base(int version, const Params &h, float *out) {
+void run_gpu_v0_base(int version, AttentionKernel attention, const Params &h, float *out) {
     // Untimed setup: copy inputs/weights to VRAM, allocate buffers, init cuBLAS.
     Params d = copy_params_to_device(h);
     GpuBuffersV0 b = make_gpu_buffers_v0();
@@ -90,7 +90,7 @@ void run_gpu_v0_base(int version, const Params &h, float *out) {
     PIPELINE_CUBLAS_CHECK(cublasCreate(&cublas));
 
     // Untimed warm-up pass (absorbs one-off CUDA/cuBLAS initialization costs).
-    gpu_forward_v0(version, cublas, d, b);
+    gpu_forward_v0(version, attention, cublas, d, b);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     // Timed region: GPU_REPS consecutive forward passes measured on Stream 0.
@@ -98,14 +98,14 @@ void run_gpu_v0_base(int version, const Params &h, float *out) {
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
     CUDA_CHECK(cudaEventRecord(start, 0));
-    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v0(version, cublas, d, b);
+    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v0(version, attention, cublas, d, b);
     CUDA_CHECK(cudaEventRecord(stop, 0));
     CUDA_CHECK(cudaEventSynchronize(stop));
 
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU (kernel v%d, pipeline v0-base): %.4f ms/forward pass (avg over %d)\n",
-           version, ms / GPU_REPS, GPU_REPS);
+    printf("GPU (kernel v%d, attn v%d, pipeline v0-base): %.4f ms/forward pass (avg over %d)\n",
+           version, static_cast<int>(attention), ms / GPU_REPS, GPU_REPS);
 
     // Copy final result back to host for CPU reference validation.
     CUDA_CHECK(cudaMemcpy(out, b.resid2, ROWS * C * sizeof(float), cudaMemcpyDeviceToHost));

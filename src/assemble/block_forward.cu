@@ -9,7 +9,7 @@
 // project.h. Once you've implemented and validated your optimized kernels
 // individually, swap them in here by changing the version argument.
 //
-// Usage: block_forward [kernel_version] [gpu|cpu] [pipeline_version]
+// Usage: block_forward [kernel_version] [gpu|cpu] [pipeline_version] [attention_version]
 //   kernel_version    kernel version passed to every launcher (default 1)
 //   gpu               (default) time the GPU forward pass, then check its output
 //                     against the CPU reference chain (the check is not timed)
@@ -23,6 +23,8 @@
 //                       5 = strided_qkv (1 big QKV GEMM + strided attention, 0 copies)
 //                       6 = cuda_graph (V5 captured into a CUDA Graph on non-blocking stream)
 //                       7 = batch_streams (B=8 split into 2 non-blocking streams of B=4)
+//   attention_version attention kernel used by the pipeline (default 1;
+//                     2 = shared-memory tiling)
 
 #include <algorithm>
 #include <chrono>
@@ -126,7 +128,7 @@ static void cpu_forward(const Params &h, float *out) {
 }
 
 static void usage(const char *prog) {
-    std::cerr << "Usage: " << prog << " [kernel_version] [gpu|cpu] [pipeline_version]" << std::endl;
+    std::cerr << "Usage: " << prog << " [kernel_version] [gpu|cpu] [pipeline_version] [attention_version]" << std::endl;
     std::cerr << "  pipeline_version: 0=base (default), 1=async_copy, 2=qkv_streams, 3=fused,\n"
               << "                    4=mem_reuse, 5=strided_qkv, 6=cuda_graph, 7=batch_streams"
               << std::endl;
@@ -134,12 +136,15 @@ static void usage(const char *prog) {
 }
 
 int main(int argc, char **argv) {
-    if (argc > 4) usage(argv[0]);
+    if (argc > 5) usage(argv[0]);
     const int version = (argc > 1) ? std::stoi(argv[1]) : 1;
     std::string device = (argc > 2) ? argv[2] : "gpu";
     std::transform(device.begin(), device.end(), device.begin(), ::tolower);
     if (device != "gpu" && device != "cpu") usage(argv[0]);
     const int pipeline_version = (argc > 3) ? std::stoi(argv[3]) : 0;
+    const int attention_arg = (argc > 4) ? std::stoi(argv[4]) : 1;
+    if (attention_arg != 1 && attention_arg != 2) usage(argv[0]);
+    const auto attention = static_cast<AttentionKernel>(attention_arg);
 
     // Keep the pipeline inputs reproducible; the fixed seed is intentional.
     std::srand(1234); // NOLINT(cert-msc51-cpp)
@@ -158,28 +163,28 @@ int main(int argc, char **argv) {
         float *gpu_out = host_alloc(ROWS * C);
         switch (pipeline_version) {
             case 0:
-                run_gpu_v0_base(version, h, gpu_out);
+                run_gpu_v0_base(version, attention, h, gpu_out);
                 break;
             case 1:
-                run_gpu_v1_async_copy(version, h, gpu_out);
+                run_gpu_v1_async_copy(version, attention, h, gpu_out);
                 break;
             case 2:
-                run_gpu_v2_qkv_streams(version, h, gpu_out);
+                run_gpu_v2_qkv_streams(version, attention, h, gpu_out);
                 break;
             case 3:
-                run_gpu_v3_fused(version, h, gpu_out);
+                run_gpu_v3_fused(version, attention, h, gpu_out);
                 break;
             case 4:
-                run_gpu_v4_mem_reuse(version, h, gpu_out);
+                run_gpu_v4_mem_reuse(version, attention, h, gpu_out);
                 break;
             case 5:
-                run_gpu_v5_strided_qkv(version, h, gpu_out);
+                run_gpu_v5_strided_qkv(version, attention, h, gpu_out);
                 break;
             case 6:
-                run_gpu_v6_cuda_graph(version, h, gpu_out);
+                run_gpu_v6_cuda_graph(version, attention, h, gpu_out);
                 break;
             case 7:
-                run_gpu_v7_batch_streams(version, h, gpu_out);
+                run_gpu_v7_batch_streams(version, attention, h, gpu_out);
                 break;
             default:
                 std::cerr << "Unknown pipeline version " << pipeline_version << std::endl;

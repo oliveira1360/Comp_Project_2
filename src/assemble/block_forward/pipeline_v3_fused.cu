@@ -137,7 +137,7 @@ static void free_stream_ctx_v3(const StreamCtxV3 &ctx) {
 
 // Enqueues one forward pass combining concurrent Q/K/V GEMMs, fused Res1+LN2,
 // and in-place GELU.
-static void gpu_forward_v3(int version, const StreamCtxV3 &ctx,
+static void gpu_forward_v3(int version, AttentionKernel attention, const StreamCtxV3 &ctx,
                            const Params &d, const GpuBuffersV3 &b) {
     // 1. Pre-attention LayerNorm on Stream 0.
     layernorm_forward(version, b.ln1_out, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
@@ -164,7 +164,7 @@ static void gpu_forward_v3(int version, const StreamCtxV3 &ctx,
     CUDA_CHECK(cudaStreamWaitEvent(0, ctx.ev_v, 0));
 
     // 5. Attention and output projection on Stream 0.
-    attention_forward(version, b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
+    attention_forward(static_cast<int>(attention), b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
     linear_forward_cublas(ctx.cublas_main, b.attn_proj_out, b.attn_out, d.attn_proj_w, ROWS, C, C);
 
     // 6. Fused Residual 1 + LayerNorm 2 in a single kernel launch.
@@ -183,14 +183,14 @@ static void gpu_forward_v3(int version, const StreamCtxV3 &ctx,
 
 } // namespace
 
-void run_gpu_v3_fused(int version, const Params &h, float *out) {
+void run_gpu_v3_fused(int version, AttentionKernel attention, const Params &h, float *out) {
     // Untimed setup: copy inputs/weights, allocate 11 buffers, streams, cuBLAS handles, events.
     Params d = copy_params_to_device(h);
     GpuBuffersV3 b = make_gpu_buffers_v3();
     StreamCtxV3 ctx = make_stream_ctx_v3();
 
     // Untimed warm-up pass.
-    gpu_forward_v3(version, ctx, d, b);
+    gpu_forward_v3(version, attention, ctx, d, b);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     // Timed region: GPU_REPS consecutive forward passes measured on Stream 0.
@@ -198,14 +198,14 @@ void run_gpu_v3_fused(int version, const Params &h, float *out) {
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
     CUDA_CHECK(cudaEventRecord(start, 0));
-    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v3(version, ctx, d, b);
+    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v3(version, attention, ctx, d, b);
     CUDA_CHECK(cudaEventRecord(stop, 0));
     CUDA_CHECK(cudaEventSynchronize(stop));
 
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU (kernel v%d, pipeline v3-fused): %.4f ms/forward pass (avg over %d)\n",
-           version, ms / GPU_REPS, GPU_REPS);
+    printf("GPU (kernel v%d, attn v%d, pipeline v3-fused): %.4f ms/forward pass (avg over %d)\n",
+           version, static_cast<int>(attention), ms / GPU_REPS, GPU_REPS);
 
     // Copy final result back to host for CPU reference validation.
     CUDA_CHECK(cudaMemcpy(out, b.resid2, ROWS * C * sizeof(float), cudaMemcpyDeviceToHost));

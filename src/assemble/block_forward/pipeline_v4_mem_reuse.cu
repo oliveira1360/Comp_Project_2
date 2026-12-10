@@ -138,7 +138,7 @@ static void free_stream_ctx_v4(const StreamCtxV4 &ctx) {
 
 // Enqueues one forward pass using ping-pong buffers, concurrent Q/K/V GEMMs,
 // fused Res1+LN2, and vectorized GELU V2 (float4) in place.
-static void gpu_forward_v4(int version, const StreamCtxV4 &ctx,
+static void gpu_forward_v4(int version, AttentionKernel attention, const StreamCtxV4 &ctx,
                            const Params &d, const GpuBuffersV4 &b) {
     // 1. LN1: d.x -> b.tmp_a.
     layernorm_forward(version, b.tmp_a, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
@@ -165,7 +165,7 @@ static void gpu_forward_v4(int version, const StreamCtxV4 &ctx,
     CUDA_CHECK(cudaStreamWaitEvent(0, ctx.ev_v, 0));
 
     // 5. Attention (writes b.tmp_a) -> Output projection (b.tmp_a -> b.tmp_b).
-    attention_forward(version, b.tmp_a, b.q, b.k, b.v, B, T, NH, HS);
+    attention_forward(static_cast<int>(attention), b.tmp_a, b.q, b.k, b.v, B, T, NH, HS);
     linear_forward_cublas(ctx.cublas_main, b.tmp_b, b.tmp_a, d.attn_proj_w, ROWS, C, C);
 
     // 6. Fused Residual 1 + LayerNorm 2: (d.x + b.tmp_b) -> b.resid1 and b.tmp_a (ln2_out).
@@ -186,14 +186,14 @@ static void gpu_forward_v4(int version, const StreamCtxV4 &ctx,
 
 } // namespace
 
-void run_gpu_v4_mem_reuse(int version, const Params &h, float *out) {
+void run_gpu_v4_mem_reuse(int version, AttentionKernel attention, const Params &h, float *out) {
     // Untimed setup: copy inputs/weights, allocate 7 ping-pong buffers, streams, cuBLAS, events.
     Params d = copy_params_to_device(h);
     GpuBuffersV4 b = make_gpu_buffers_v4();
     StreamCtxV4 ctx = make_stream_ctx_v4();
 
     // Untimed warm-up pass.
-    gpu_forward_v4(version, ctx, d, b);
+    gpu_forward_v4(version, attention, ctx, d, b);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     // Timed region: GPU_REPS consecutive forward passes measured on Stream 0.
@@ -201,14 +201,14 @@ void run_gpu_v4_mem_reuse(int version, const Params &h, float *out) {
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
     CUDA_CHECK(cudaEventRecord(start, 0));
-    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v4(version, ctx, d, b);
+    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v4(version, attention, ctx, d, b);
     CUDA_CHECK(cudaEventRecord(stop, 0));
     CUDA_CHECK(cudaEventSynchronize(stop));
 
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU (kernel v%d, pipeline v4-mem_reuse): %.4f ms/forward pass (avg over %d)\n",
-           version, ms / GPU_REPS, GPU_REPS);
+    printf("GPU (kernel v%d, attn v%d, pipeline v4-mem_reuse): %.4f ms/forward pass (avg over %d)\n",
+           version, static_cast<int>(attention), ms / GPU_REPS, GPU_REPS);
 
     // Final output resides in b.tmp_a.
     CUDA_CHECK(cudaMemcpy(out, b.tmp_a, ROWS * C * sizeof(float), cudaMemcpyDeviceToHost));

@@ -191,7 +191,7 @@ static void free_gpu_buffers_v6(const GpuBuffersV6 &b) {
 
 // Enqueues all 9 forward-pass operations onto `stream` (used both for the
 // pre-capture warm-up and inside cudaStreamBeginCapture/EndCapture).
-static void enqueue_v6_ops(cublasHandle_t cublas, cudaStream_t stream,
+static void enqueue_v6_ops(AttentionKernel attention, cublasHandle_t cublas, cudaStream_t stream,
                            const Params &d, const GpuBuffersV6 &b) {
     // 1. LN1 (d.x -> b.tmp_a).
     {
@@ -206,7 +206,9 @@ static void enqueue_v6_ops(cublasHandle_t cublas, cudaStream_t stream,
     linear_forward_cublas(cublas, b.qkv, b.tmp_a, d.qkv_w, ROWS, C, 3 * C);
 
     // 3. Strided causal self-attention on `stream` (b.qkv -> b.tmp_a).
-    {
+    if (attention == AttentionKernel::Tiled) {
+        attention_forward_v2(b.tmp_a, b.qkv, b.qkv + C, b.qkv + 2 * C, B, T, NH, HS, 3 * C, stream);
+    } else {
         constexpr int total = B * NH * T;
         constexpr int block = 128;
         constexpr int grid = (total + block - 1) / block;
@@ -255,7 +257,7 @@ static void enqueue_v6_ops(cublasHandle_t cublas, cudaStream_t stream,
 
 } // namespace
 
-void run_gpu_v6_cuda_graph(int version, const Params &h, float *out) {
+void run_gpu_v6_cuda_graph(int version, AttentionKernel attention, const Params &h, float *out) {
     (void)version; // V6 uses its dedicated stream-capturable kernels (matches V5 ops).
     if (T > MAX_T_V6) {
         std::cerr << "pipeline v6: T=" << T << " exceeds MAX_T_V6=" << MAX_T_V6 << std::endl;
@@ -275,14 +277,14 @@ void run_gpu_v6_cuda_graph(int version, const Params &h, float *out) {
 
     // Step 1 (untimed warm-up BEFORE capture): ensures cuBLAS completes any lazy
     // internal allocation outside cudaStreamBeginCapture (forbidden during capture).
-    enqueue_v6_ops(cublas, main_stream, d, b);
+    enqueue_v6_ops(attention, cublas, main_stream, d, b);
     CUDA_CHECK(cudaStreamSynchronize(main_stream));
 
     // Step 2 (capture once): record the entire 9-op forward pass into a CUDA Graph.
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
     CUDA_CHECK(cudaStreamBeginCapture(main_stream, cudaStreamCaptureModeGlobal));
-    enqueue_v6_ops(cublas, main_stream, d, b);
+    enqueue_v6_ops(attention, cublas, main_stream, d, b);
     CUDA_CHECK(cudaStreamEndCapture(main_stream, &graph));
     // 5-argument signature works identically on CUDA 11.x and CUDA 12.x toolkits.
     CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
@@ -301,8 +303,8 @@ void run_gpu_v6_cuda_graph(int version, const Params &h, float *out) {
 
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU (kernel v%d, pipeline v6-cuda_graph): %.4f ms/forward pass (avg over %d)\n",
-           version, ms / GPU_REPS, GPU_REPS);
+    printf("GPU (kernel v%d, attn v%d, pipeline v6-cuda_graph): %.4f ms/forward pass (avg over %d)\n",
+           version, static_cast<int>(attention), ms / GPU_REPS, GPU_REPS);
 
     // Copy final output (b.tmp_a) back to host for CPU reference validation.
     CUDA_CHECK(cudaMemcpy(out, b.tmp_a, ROWS * C * sizeof(float), cudaMemcpyDeviceToHost));

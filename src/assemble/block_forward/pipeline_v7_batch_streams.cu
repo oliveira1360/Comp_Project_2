@@ -194,7 +194,7 @@ static void free_gpu_buffers_v7(const GpuBuffersV7 &b) {
 
 // Enqueues one independent batch chunk `chunk_idx` (B_CHUNK sequences = ROWS_CHUNK rows)
 // onto its dedicated non-blocking stream and cuBLAS handle.
-static void enqueue_chunk_v7(int chunk_idx, cublasHandle_t cublas, cudaStream_t stream,
+static void enqueue_chunk_v7(int chunk_idx, AttentionKernel attention, cublasHandle_t cublas, cudaStream_t stream,
                              const Params &d, const GpuBuffersV7 &b) {
     // Disjoint per-chunk buffer slices (weights in `d` are read-only and shared).
     const std::size_t row_off = static_cast<std::size_t>(chunk_idx) * ROWS_CHUNK;
@@ -218,7 +218,9 @@ static void enqueue_chunk_v7(int chunk_idx, cublasHandle_t cublas, cudaStream_t 
     linear_forward_cublas(cublas, qkv_s, tmp_a_s, d.qkv_w, ROWS_CHUNK, C, 3 * C);
 
     // 3. Strided causal self-attention over B_CHUNK sequences (qkv_s -> tmp_a_s).
-    {
+    if (attention == AttentionKernel::Tiled) {
+        attention_forward_v2(tmp_a_s, qkv_s, qkv_s + C, qkv_s + 2 * C, B_CHUNK, T, NH, HS, 3 * C, stream);
+    } else {
         constexpr int total = B_CHUNK * NH * T;
         constexpr int block = 128;
         constexpr int grid = (total + block - 1) / block;
@@ -263,7 +265,7 @@ static void enqueue_chunk_v7(int chunk_idx, cublasHandle_t cublas, cudaStream_t 
 
 } // namespace
 
-void run_gpu_v7_batch_streams(int version, const Params &h, float *out) {
+void run_gpu_v7_batch_streams(int version, AttentionKernel attention, const Params &h, float *out) {
     (void)version; // V7 uses dedicated stream-aware kernels over batch chunks.
     if (T > MAX_T_V7) {
         std::cerr << "pipeline v7: T=" << T << " exceeds MAX_T_V7=" << MAX_T_V7 << std::endl;
@@ -285,7 +287,7 @@ void run_gpu_v7_batch_streams(int version, const Params &h, float *out) {
     }
 
     // Untimed warm-up across all batch streams.
-    for (int s = 0; s < NUM_STREAMS; s++) enqueue_chunk_v7(s, cublas[s], streams[s], d, b);
+    for (int s = 0; s < NUM_STREAMS; s++) enqueue_chunk_v7(s, attention, cublas[s], streams[s], d, b);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     // Timed region: synchronize start and stop across all non-blocking streams via events
@@ -301,7 +303,7 @@ void run_gpu_v7_batch_streams(int version, const Params &h, float *out) {
 
     for (int i = 0; i < GPU_REPS; i++) {
         for (int s = 0; s < NUM_STREAMS; s++) {
-            enqueue_chunk_v7(s, cublas[s], streams[s], d, b);
+            enqueue_chunk_v7(s, attention, cublas[s], streams[s], d, b);
         }
     }
 
@@ -315,8 +317,8 @@ void run_gpu_v7_batch_streams(int version, const Params &h, float *out) {
 
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU (kernel v%d, pipeline v7-batch_streams): %.4f ms/forward pass (avg over %d)\n",
-           version, ms / GPU_REPS, GPU_REPS);
+    printf("GPU (kernel v%d, attn v%d, pipeline v7-batch_streams): %.4f ms/forward pass (avg over %d)\n",
+           version, static_cast<int>(attention), ms / GPU_REPS, GPU_REPS);
 
     // Both streams wrote their disjoint halves directly into contiguous b.tmp_a.
     CUDA_CHECK(cudaMemcpy(out, b.tmp_a, ROWS * C * sizeof(float), cudaMemcpyDeviceToHost));

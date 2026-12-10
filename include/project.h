@@ -51,4 +51,13 @@ void softmax_forward(int version, float* d_out, const float* d_inp, int rows, in
 void attention_forward(int version, float* d_out, const float* d_q, const float* d_k,
                         const float* d_v, int B, int T, int NH, int HS);
 
+typedef struct CUstream_st* cudaStream_t;  // same typedef as cuda_runtime.h (no CUDA include needed here)
+
+// Attention V2 (shared-memory tiling) with explicit row stride and stream.
+// ld = row stride of q/k/v in floats: NH*HS for separate [B, T, C] buffers,
+// 3*NH*HS when q/k/v point into one interleaved [B, T, 3C] QKV buffer.
+// d_out is always contiguous [B, T, C]. Usable inside CUDA Graph capture.
+void attention_forward_v2(float* d_out, const float* d_q, const float* d_k, const float* d_v,
+                          int B, int T, int NH, int HS, int ld, cudaStream_t stream);
+
 #endif //COMPAR2627_TRANSFORMER_CUDA_H

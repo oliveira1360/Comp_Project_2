@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <iostream>
 #include "project.h"
+#include "launch_config.h"
 
 __device__ static float gelu(float x) {
     return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
@@ -37,14 +38,16 @@ __global__ static void gelu_forward_kernel_v2(float* out, const float* inp, int 
 
 
 void gelu_forward(const int version, float* d_out, const float* d_inp, const int N) {
-    constexpr int block = 256; // TODO: test with other values
-    const int grid = (N + block - 1) / block;
-
     switch (version) {
-        case 1:
+        case 1: {
+            // Block size chosen once by the occupancy API (see launch_config.h).
+            static const int block = occupancy_block_size(gelu_forward_kernel);
+            const int grid = (N + block - 1) / block;
             gelu_forward_kernel<<<grid, block>>>(d_out, d_inp, N);
             break;
+        }
         case 2: {
+            static const int block = occupancy_block_size(gelu_forward_kernel_v2);
             const int threads = (N + 3) / 4;                   // one thread per float4 (rounded up)
             const int grid = (threads + block - 1) / block;
             gelu_forward_kernel_v2<<<grid, block>>>(d_out, d_inp, N);

@@ -146,14 +146,16 @@ static void free_gpu_buffers_v5(const GpuBuffersV5 &b) {
 
 // Enqueues one forward pass using a single large QKV GEMM, strided attention
 // (zero copies), ping-pong buffers, fused Res1+LN2, and in-place GELU V2.
-static void gpu_forward_v5(int version, cublasHandle_t cublas,
+static void gpu_forward_v5(int version, AttentionKernel attention, cublasHandle_t cublas,
                            const Params &d, const GpuBuffersV5 &b) {
     // 1. LN1 (d.x -> b.tmp_a) and single large QKV GEMM (b.tmp_a -> b.qkv [ROWS, 3*C]).
     layernorm_forward(version, b.tmp_a, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
     linear_forward_cublas(cublas, b.qkv, b.tmp_a, d.qkv_w, ROWS, C, 3 * C);
 
     // 2. Strided causal attention reading Q/K/V directly from b.qkv -> b.tmp_a (0 D2D copies).
-    {
+    if (attention == AttentionKernel::Tiled) {
+        attention_forward_v2(b.tmp_a, b.qkv, b.qkv + C, b.qkv + 2 * C, B, T, NH, HS, 3 * C, 0);
+    } else {
         constexpr int total = B * NH * T;
         constexpr int block = 128;
         constexpr int grid = (total + block - 1) / block;
@@ -182,7 +184,7 @@ static void gpu_forward_v5(int version, cublasHandle_t cublas,
 
 } // namespace
 
-void run_gpu_v5_strided_qkv(int version, const Params &h, float *out) {
+void run_gpu_v5_strided_qkv(int version, AttentionKernel attention, const Params &h, float *out) {
     if (T > MAX_T_V5) {
         std::cerr << "pipeline v5: T=" << T << " exceeds MAX_T_V5=" << MAX_T_V5 << std::endl;
         std::exit(1);
@@ -196,7 +198,7 @@ void run_gpu_v5_strided_qkv(int version, const Params &h, float *out) {
     PIPELINE_CUBLAS_CHECK(cublasCreate(&cublas));
 
     // Untimed warm-up pass.
-    gpu_forward_v5(version, cublas, d, b);
+    gpu_forward_v5(version, attention, cublas, d, b);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     // Timed region: GPU_REPS consecutive forward passes measured on Stream 0.
@@ -204,14 +206,14 @@ void run_gpu_v5_strided_qkv(int version, const Params &h, float *out) {
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
     CUDA_CHECK(cudaEventRecord(start, 0));
-    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v5(version, cublas, d, b);
+    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v5(version, attention, cublas, d, b);
     CUDA_CHECK(cudaEventRecord(stop, 0));
     CUDA_CHECK(cudaEventSynchronize(stop));
 
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU (kernel v%d, pipeline v5-strided_qkv): %.4f ms/forward pass (avg over %d)\n",
-           version, ms / GPU_REPS, GPU_REPS);
+    printf("GPU (kernel v%d, attn v%d, pipeline v5-strided_qkv): %.4f ms/forward pass (avg over %d)\n",
+           version, static_cast<int>(attention), ms / GPU_REPS, GPU_REPS);
 
     // Final output resides in b.tmp_a.
     CUDA_CHECK(cudaMemcpy(out, b.tmp_a, ROWS * C * sizeof(float), cudaMemcpyDeviceToHost));

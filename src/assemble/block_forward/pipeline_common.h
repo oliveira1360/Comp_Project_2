@@ -36,7 +36,11 @@ static constexpr int ROWS = B * T;
 static constexpr float EPS = 1e-5f;
 
 // Number of timed GPU forward passes executed after one untimed warm-up pass.
-static constexpr int GPU_REPS = 10;
+// The timed window must be long enough for the GPU to leave its idle clock
+// state: the CPU reference runs before each test and the GPU drops to ~500 MHz
+// meanwhile. With 10 passes (~7 ms with attention V2) the window ended before
+// the clocks ramped up and the results varied by up to 10x between runs.
+static constexpr int GPU_REPS = 200;
 
 // Input tensor and read-only weights shared by host (CPU) and device (GPU) paths.
 struct Params {
@@ -89,16 +93,27 @@ static inline void free_device_params(const Params &d) {
     for (float *p : all) CUDA_CHECK(cudaFree(p));
 }
 
+/**
+ * Attention kernel used by a pipeline. The other kernels keep using the
+ * integer `version` argument of run_gpu_*; attention is selected separately
+ * because only attention has an optimized (V2) implementation that the
+ * strided pipelines (V5-V7) can call directly on the interleaved QKV buffer.
+ */
+enum class AttentionKernel : int {
+    Naive = 1,  // one thread per query, scores in local memory (attention V1)
+    Tiled = 2,  // shared-memory K/V tiles, one warp per query (attention V2)
+};
+
 // Pipeline version entry points. Each copies inputs/weights to the GPU, runs one
 // untimed warm-up pass, times GPU_REPS forward passes with cudaEvents, and
 // copies the final [ROWS, C] output back to host `out`.
-void run_gpu_v0_base(int version, const Params &h, float *out);
-void run_gpu_v1_async_copy(int version, const Params &h, float *out);
-void run_gpu_v2_qkv_streams(int version, const Params &h, float *out);
-void run_gpu_v3_fused(int version, const Params &h, float *out);
-void run_gpu_v4_mem_reuse(int version, const Params &h, float *out);
-void run_gpu_v5_strided_qkv(int version, const Params &h, float *out);
-void run_gpu_v6_cuda_graph(int version, const Params &h, float *out);
-void run_gpu_v7_batch_streams(int version, const Params &h, float *out);
+void run_gpu_v0_base(int version, AttentionKernel attention, const Params &h, float *out);
+void run_gpu_v1_async_copy(int version, AttentionKernel attention, const Params &h, float *out);
+void run_gpu_v2_qkv_streams(int version, AttentionKernel attention, const Params &h, float *out);
+void run_gpu_v3_fused(int version, AttentionKernel attention, const Params &h, float *out);
+void run_gpu_v4_mem_reuse(int version, AttentionKernel attention, const Params &h, float *out);
+void run_gpu_v5_strided_qkv(int version, AttentionKernel attention, const Params &h, float *out);
+void run_gpu_v6_cuda_graph(int version, AttentionKernel attention, const Params &h, float *out);
+void run_gpu_v7_batch_streams(int version, AttentionKernel attention, const Params &h, float *out);
 
 #endif // COMPAR2627_PIPELINE_COMMON_H

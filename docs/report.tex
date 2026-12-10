@@ -1,0 +1,340 @@
+% Project 2 report -- CUDA transformer inference kernels.
+% The assignment asks for the LaTeX template in a report/ directory; that
+% template is not in this repository, so this file uses a plain article layout.
+% To submit, move the sections below into the official template.
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=2cm]{geometry}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{pgfplots}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\pgfplotsset{compat=1.18}
+\sisetup{group-separator={,},group-minimum-digits=4}
+\setlist{nosep,leftmargin=*}
+\setlength{\parskip}{3pt}
+\setlength{\parindent}{0pt}
+
+\definecolor{naive}{RGB}{150,150,150}
+\definecolor{tiled}{RGB}{31,119,180}
+\lstset{basicstyle=\ttfamily\footnotesize,columns=fullflexible,frame=single,framesep=2pt,
+        keywordstyle=\bfseries,language=C++,morekeywords={__global__,__shared__,__shfl_sync,__shfl_xor_sync,__syncthreads}}
+
+\title{\vspace{-1.2cm}Computação Paralela 2026/27 -- Project 2\\
+\large CUDA kernels and pipeline for a GPT-2 transformer block}
+\author{Group \textit{[number]} -- Diogo Oliveira \textit{[student no.]}, André Nunes \textit{[student no.]}}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+\vspace{-0.6cm}
+
+%==============================================================================
+\section{Setup and methodology}
+
+\textbf{Hardware and software.} All numbers come from one machine: NVIDIA GeForce RTX 3060 12\,GB
+(Ampere, compute capability 8.6, 28 SMs, \SI{360}{GB/s} peak DRAM bandwidth~\cite{rtx30}),
+driver 621.47, CUDA 13.5, MSVC 19.52, Windows 11, Release build (\texttt{-O3}).
+The problem size is the assignment's reference block, a pre-LayerNorm GPT-2 transformer block~\cite{vaswani,attention}
+with GELU activation~\cite{gelu}: $B=8$, $T=128$, $C=256$, $NH=4$ ($HS=64$).
+
+\textbf{Correctness.} Every GPU version is compared with the provided CPU reference (\texttt{reference.cpp})
+through \texttt{check\_tensor} with the assignment's tolerances ($10^{-3}$ per kernel, $2\cdot10^{-2}$ for the
+whole block). The test suite has 41 Google Test cases and all of them pass, including edge cases
+for the optimized kernels (sequence lengths that are not multiples of the tile sizes, $T=1$,
+head sizes 32/96/128, element counts that are not multiples of 4).
+
+\textbf{Timing.} Kernel times are \texttt{cudaEvent} averages over 20--100 launches; pipeline times
+are averages over 200 forward passes after one warm-up pass. Each test program was run 7 times
+(\texttt{scripts/run\_all.ps1}) and we report the mean; the standard deviation is below 1\,\% for the
+pipelines and attention and up to 7\,\% for the 30--40\,\si{\micro s} element-wise kernels. CPU times are the best of 10--20 runs of the reference code.
+Hardware metrics come from Nsight Compute~\cite{ncu} (one launch per kernel, default clock control);
+the per-kernel breakdown of the pipeline comes from Nsight Systems.
+
+\textbf{A measurement pitfall.} The pipeline tests first used only 10 timed passes. With the fast
+attention kernel this is a \SI{7}{ms} window, right after the CPU reference has left the GPU idle.
+\texttt{nvidia-smi} showed the SM clock at \SIrange{480}{640}{MHz} with throttle reason ``GPU idle''
+during those windows, and the same pipeline varied between 0.7 and \SI{9}{ms} from run to run.
+Keeping the GPU busy from a second process removed the outliers, which confirmed dynamic
+frequency scaling~\cite{dvfs} as the cause. We raised the window to 200 passes (\texttt{GPU\_REPS}),
+after which the deviation dropped below 1\,\%.
+
+%==============================================================================
+\section{Phase 1 -- Base CUDA implementations}
+
+\begin{itemize}
+  \item \textbf{GELU, residual add}: one thread per element.
+  \item \textbf{LayerNorm, softmax}: one thread per row; each thread loops over the $C$ (or $T$)
+        values of its row to compute mean/variance (max/sum for softmax) and then writes the row.
+  \item \textbf{Attention}: one thread per query $(b,h,t)$. The thread computes the $t+1$ causal scores
+        into a local array \texttt{scores[256]}, applies softmax, and accumulates the weighted sum of $V$.
+\end{itemize}
+
+\begin{table}[h]
+\centering\small
+\caption{Phase 1 kernels: CPU reference vs.\ base CUDA version (V1), with Nsight Compute metrics of V1,
+measured with the starter kit's fixed block sizes (Section~\ref{sec:blocksize} covers the automatic choice).
+``Load eff.'' is the fraction of each fetched 32-byte sector that the warp actually uses.}
+\label{tab:phase1}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrr}
+\toprule
+Kernel & CPU (ms) & V1 (ms) & Speed-up & Grid$\times$block & Occupancy & Load eff. & DRAM (\% peak) \\
+\midrule
+GELU ($2^{20}$ elem.)      & 14.50 & 0.032 & 453$\times$ & 4096$\times$256 & 83\,\% & 100\,\% & 88\,\% \\
+Residual ($2^{20}$ elem.)  &  0.107 & 0.044 & 2.4$\times$ & 4096$\times$256 & 84\,\% & 100\,\% & 92\,\% \\
+LayerNorm ($1024\times256$) &  0.394 & 0.097 & 4.1$\times$ &    8$\times$128 &  8\,\% & 12.5\,\% &  7\,\% \\
+Softmax ($4096\times128$)  &  1.241 & 0.158 & 7.8$\times$ &   32$\times$128 & 10\,\% & 12.5\,\% & 13\,\% \\
+Attention                  & 12.46 & 3.055 & 4.1$\times$ &   32$\times$128 &  7\,\% & 12.5\,\% &  2\,\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:phase1} splits the kernels in two groups. GELU and residual are element-wise:
+consecutive threads read consecutive addresses, every sector is fully used and the kernels already
+run at 88--92\,\% of the DRAM peak. They are memory-bound~\cite{roofline} and close to their limit.
+GELU gains far more over the CPU than residual because \texttt{tanhf} makes it compute-heavy on the CPU,
+while on the GPU both are limited by the same \SI{8}{MB} of traffic.
+
+LayerNorm, softmax and attention map one \emph{row} to one thread. Two problems follow. First, there are
+too few threads: 1,024 rows become 8 blocks for 28 SMs, so occupancy stays at 7--10\,\%. Second, in a warp
+the 32 threads read 32 different rows at the same column, so each 32-byte sector serves one 4-byte
+float (12.5\,\% load efficiency), the uncoalesced pattern the CUDA guide warns against~\cite{bestpractices}. Attention adds a third problem: \texttt{scores[256]} does not fit in
+registers and is spilled to local memory (\SI{7.1}{MB} of local loads and stores per launch).
+
+%==============================================================================
+\section{Phase 2 -- Pipeline optimization}
+
+The block is LN1 $\rightarrow$ QKV GEMM $\rightarrow$ attention $\rightarrow$ projection GEMM $\rightarrow$
+residual $\rightarrow$ LN2 $\rightarrow$ FFN1 $\rightarrow$ GELU $\rightarrow$ FFN2 $\rightarrow$ residual,
+with the GEMMs in cuBLAS. Eight pipeline versions were written, each building on the previous ones:
+\begin{itemize}
+  \item \textbf{V0} sequential baseline on the default stream (13 buffers, 3 \texttt{cudaMemcpy2D} to split Q/K/V).
+  \item \textbf{V1} the three Q/K/V copies run asynchronously on three streams, joined with events.
+  \item \textbf{V2} three Q/K/V GEMMs on three streams instead of one GEMM plus copies.
+  \item \textbf{V3} V2 plus a fused residual+LayerNorm kernel and in-place GELU.
+  \item \textbf{V4} V3 with ping-pong buffer reuse (\SI{21}{MB} $\rightarrow$ \SI{10}{MB}) and GELU V2.
+  \item \textbf{V5} one QKV GEMM and an attention kernel that reads Q/K/V with a $3C$ row stride (no copies).
+  \item \textbf{V6} V5 captured once into a CUDA Graph and replayed (one CPU launch per pass).
+  \item \textbf{V7} the batch split in two halves ($B=4$ each) on two concurrent streams.
+\end{itemize}
+To measure the pipelines with the optimized attention kernel of Phase~3, every version takes an
+\texttt{AttentionKernel} argument (naive V1 or tiled V2). V5--V7 call the tiled kernel directly on the
+interleaved QKV buffer through its row-stride parameter, and V6 records it inside the graph.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[ybar, bar width=7pt, width=0.95\linewidth, height=4.6cm,
+  ylabel={ms / forward pass}, ymin=0, ymax=4.0,
+  symbolic x coords={V0,V1,V2,V3,V4,V5,V6,V7}, xtick=data,
+  enlarge x limits=0.08, legend style={at={(0.5,1.02)},anchor=south,legend columns=2,font=\small,draw=none},
+  legend image code/.code={\draw[#1,draw=none] (0cm,-0.1cm) rectangle (0.3cm,0.1cm);},
+  nodes near coords, nodes near coords style={font=\tiny,/pgf/number format/fixed,/pgf/number format/fixed zerofill,/pgf/number format/precision=2},
+  tick label style={font=\small}, label style={font=\small}]
+\addplot[fill=naive,draw=none] coordinates {(V0,3.421)(V1,3.504)(V2,3.521)(V3,3.568)(V4,3.509)(V5,3.004)(V6,2.989)(V7,3.079)};
+\addplot[fill=tiled,draw=none] coordinates {(V0,0.703)(V1,0.788)(V2,0.789)(V3,0.829)(V4,0.792)(V5,0.677)(V6,0.659)(V7,0.646)};
+\legend{attention V1 (naive), attention V2 (tiled)}
+\end{axis}
+\end{tikzpicture}
+\vspace{-0.2cm}
+\caption{Time per forward pass of each pipeline version (mean of 7 runs $\times$ 200 passes), attention V1 with its
+original block of 128 threads. The CPU reference takes \SI{528}{ms}.}
+\label{fig:pipeline}
+\end{figure}
+
+\textbf{With the naive attention kernel}, the pipeline versions differ little: the best (V6) takes 13\,\% less
+time than V0. Nsight Systems explains why: attention is 85\,\% of the GPU time of a pass (\SI{3.06}{ms} of \SI{3.58}{ms}).
+Overlapping or removing the copies around it can only act on the remaining 15\,\%. V5--V7 gain the most
+because they remove the three \SI{1}{MB} \texttt{cudaMemcpy2D} copies and V6 also
+removes per-kernel launch overhead. V3 and V4 do not help: the fused residual+LayerNorm kernel keeps the
+one-thread-per-row layout of Table~\ref{tab:phase1}, so it saves one launch and one pass over \SI{1}{MB}
+but still runs on 8--16 blocks.
+V1--V4 are even 2--4\,\% slower than V0 (see below).
+
+\textbf{With the tiled attention kernel}, every pipeline version gets 4.3--4.9$\times$ faster; the best one (V7, \SI{0.646}{ms})
+is 5.3$\times$ faster than the original V0 and 817$\times$ faster than the CPU block (\SI{528}{ms}). The breakdown of V0 changes completely: LayerNorm
+(2 calls) is now the largest share with 25\,\%, attention 24\,\%, the four GEMMs 45\,\%, GELU and residual 6\,\%.
+V1--V4 are now 12--18\,\% \emph{slower} than V0. In absolute terms their extra streams, events and the
+split into three smaller GEMMs cost the same \SIrange{0.08}{0.15}{ms} as with the naive kernel, but that is now
+a large fraction of a \SI{0.7}{ms} pass. Overlap does not pay off here because the GEMMs and kernels of
+one block are short and depend on each other. V5--V7 remain the fastest because they remove work
+(copies, CPU launches) instead of overlapping it; V7 is 2\,\% faster than V6.
+
+%==============================================================================
+\section{Phase 3 -- Kernel optimization}
+
+\subsection{GELU: vectorized float4 accesses}
+V2 reads and writes a \texttt{float4} per thread (16-byte transactions), with a scalar tail for the last
+$N \bmod 4$ elements. Nsight Compute confirms the expected effect on instructions and its absence on time:
+
+\begin{table}[h]
+\centering\small
+\caption{GELU V1 vs.\ V2 (Nsight Compute, one launch of $2^{20}$ elements).}
+\label{tab:gelu}
+\begin{tabular}{lrrrrrr}
+\toprule
+ & Duration & Global ld / st instr. & Total instr. & DRAM read / write & DRAM (\% peak) & Occupancy \\
+\midrule
+V1 & \SI{26.8}{\micro s} & 32,768 / 32,768 & 1.21\,M & 4.20 / 4.04\,MB & 87.9\,\% & 83\,\% \\
+V2 & \SI{26.5}{\micro s} &  8,192 /  8,192 & 0.93\,M & 4.20 / 4.06\,MB & 89.0\,\% & 80\,\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Memory instructions drop by exactly 4$\times$ and the total instruction count by 24\,\%, but the bytes moved
+are the same and V1 was already at 88\,\% of the DRAM peak. The kernel cannot go faster than
+\SI{8.2}{MB}$\,/\,$\SI{360}{GB/s} $=$ \SI{23}{\micro s}; V2 moves from \SI{26.8}{} to \SI{26.5}{\micro s}
+in Nsight Compute (1\,\%) and from \SI{32.0}{} to \SI{29.7}{\micro s} in the cudaEvent timings, where the
+standard deviation is \SI{1.5}{\micro s}. Load/store efficiency was already 100\,\% in V1 because the
+accesses were coalesced, so vectorization only reduces issue pressure, which was not the bottleneck.
+The same reasoning applies to the residual kernel (92\,\% of peak).
+The \texttt{float4} type is what makes this work: a variant that gives each thread four elements through
+four scalar loads (\texttt{inp[4*i]} \dots\ \texttt{inp[4*i+3]}) compiles to four 32-bit loads, makes the warp read
+addresses 16 bytes apart (25\,\% sector efficiency, 2.5$\times$ more L2 traffic) and takes \SI{30.8}{\micro s}, 16\,\% slower than V1.
+
+\subsection{Attention: shared-memory tiling}
+V2 assigns one block to 8 consecutive queries of the same $(b,h)$ and one \emph{warp} to each query.
+The block walks over the keys in tiles of 32: each K/V tile is loaded once, coalesced, into shared memory
+and then used by the 8 queries~\cite{tiling}. Inside a tile, lane $j$ computes the score of key $j$; the warp
+combines the tile into a running maximum and sum (online softmax~\cite{onlinesoftmax}, as in FlashAttention~\cite{flash}),
+so no score array is stored, and each lane accumulates 2 of the 64 output dimensions. K rows are padded
+to $HS+1$ floats so that the 32 lanes, which read 32 different rows of the same column, fall in different
+shared-memory banks~\cite{banks}. Keys after the last query of the block are never loaded (causal mask).
+
+\begin{lstlisting}
+for (int k0 = 0; k0 <= last_key; k0 += 32) {            // K/V tiles
+    load K[k0..k0+31], V[k0..k0+31] into shared memory; __syncthreads();
+    score  = (k0+lane <= t) ? dot(q, sK[lane]) * scale : -inf;
+    m_new  = max(m, warp_max(score));  corr = exp(m - m_new);
+    p      = exp(score - m_new);       l = l * corr + warp_sum(p);
+    acc[i] = acc[i] * corr + sum_j shfl(p, j) * sV[j][lane + 32 i];  m = m_new;
+}
+out[t][lane + 32 i] = acc[i] / l;
+\end{lstlisting}
+
+\begin{table}[h]
+\centering\small
+\caption{Attention V1 vs.\ V2 (Nsight Compute, one launch, $B{=}8$, $T{=}128$, $NH{=}4$, $HS{=}64$).}
+\label{tab:attention}
+\begin{tabular}{lrrr}
+\toprule
+Metric & V1 (naive) & V2 (tiled) & Ratio \\
+\midrule
+Duration                                & \SI{3022}{\micro s} & \SI{162}{\micro s} & 18.7$\times$ \\
+Grid $\times$ block                     & 32 $\times$ 128     & 512 $\times$ 256   & \\
+Achieved occupancy                      & 6.9\,\%             & 73.6\,\%           & \\
+Global load instructions                & 2,621,440           & 172,032            & 15.2$\times$ \\
+Load efficiency (bytes used / sector)   & 12.5\,\%            & 100\,\%            & \\
+L2 traffic                              & \SI{979.7}{MB}      & \SI{20.9}{MB}      & 47$\times$ \\
+Local memory loads + stores (spills)    & \SI{7.1}{MB}        & 0                  & \\
+SM throughput (\% of peak)              & 4.3\,\%             & 69.5\,\%           & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:attention} links each design decision to a metric. Tiling and coalesced tile loads cut the
+L2 traffic by 47$\times$: in V1 every query re-reads all previous K and V rows from global memory with
+12.5\,\% sector efficiency; in V2 each row is read once per block of 8 queries with full sectors. One warp per
+query gives 32$\times$ more threads (131,072 vs.\ 4,096), which raises occupancy from 7\,\% to 74\,\% and lets
+the SMs hide memory latency. The online softmax removes the local-memory spill. The kernel is now
+limited by SM throughput (70\,\%) rather than memory, and runs 17.5$\times$ faster in the cudaEvent timings
+(\SI{3.055}{ms} $\rightarrow$ \SI{0.175}{ms}, 71$\times$ faster than the CPU).
+
+\subsection{Block size from the occupancy API}\label{sec:blocksize}
+The GELU (V1, V2) and attention V1 launchers no longer hard-code the block size. They call the CUDA
+occupancy API (\texttt{cudaOccupancy\-MaxPotential\-BlockSize}) once and cache the result
+(\texttt{include/launch\_config.h}).
+The API returns the block size with the highest theoretical occupancy per SM; on the RTX 3060 it is 768
+threads for all three kernels. Table~\ref{tab:blocksize} compares it with fixed sizes.
+
+\begin{table}[h]
+\centering\small
+\caption{Kernel time vs.\ block size (Nsight Compute, median of 5 launches). Bold: size chosen by the API.}
+\label{tab:blocksize}
+\begin{tabular}{lrrrrr}
+\toprule
+Block size & 128 & 256 & 512 & \textbf{768} & 1024 \\
+\midrule
+GELU V1 (\si{\micro s})          & 24.3 & 24.3 & 24.6 & \textbf{25.0} & 29.0 \\
+GELU V2 (\si{\micro s})          & 23.3 & 23.3 & 23.4 & \textbf{23.4} & 23.7 \\
+Attention V1 (ms)                 & 3.02 &  --  &  --  & \textbf{7.04} &  --  \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+For GELU the choice makes no difference: any size from 128 to 768 gives the same time, as expected for a
+memory-bound kernel, and only 1024 hurts V1 (achieved occupancy drops to 56\,\%). Both 256 and 768 reach
+100\,\% theoretical occupancy; the API returns the larger one, whose achieved occupancy is lower
+(74\,\% vs.\ 83\,\%). For attention V1 the API is 2.3$\times$ slower. The kernel has only 4,096 threads, so
+768-thread blocks give 6 blocks for 28 SMs: 22 SMs stay idle and the active-SM ratio falls to 19\,\%. The API
+maximizes occupancy \emph{per SM} but does not know how many threads the grid has. The comparisons in the
+rest of this report use the original block of 128 for attention V1; with the API block its baseline would be
+\SI{8.4}{ms} and the speed-up of V2 would look larger than what tiling actually achieves. Attention V2 keeps
+its block of 256 threads because the block size is part of the algorithm (8 warps for 8 queries).
+
+\subsection{Residual, LayerNorm and softmax}
+Optimized versions of these three kernels are not implemented yet. The metrics show where the gain is:
+residual is already at 92\,\% of the DRAM peak, so float4 would give at most a few percent, as for GELU.
+LayerNorm and softmax have the same defects as attention V1 (12.5\,\% load efficiency, 8--10\,\% occupancy),
+and the fix suggested in the assignment (one block or warp per row, reductions with \texttt{\_\_shfl\_down\_sync},
+online softmax) targets exactly those numbers. After the attention optimization LayerNorm is the largest
+kernel in the pipeline (25\,\% of a pass), so it is the next step.
+
+%==============================================================================
+\section{Conclusions}
+The block runs in \SI{0.646}{ms} on the GPU against \SI{528}{ms} for the CPU reference. Almost all of the
+improvement over the base GPU pipeline (\SI{3.42}{ms}) came from one kernel: attention was 85\,\% of the
+pass and shared-memory tiling made it 17.5$\times$ faster. The stream-level optimizations of Phase~2 saved
+at most 13\,\% while attention dominated, and the versions that only add overlap (V1--V4) were slower than
+the baseline in both cases; the versions that remove work (copies, launches) were the only ones that paid off. GELU vectorization confirmed the roofline
+argument: a kernel already at 88\,\% of the memory bandwidth cannot improve by changing its instructions.
+The occupancy API gave no gain for GELU and made attention V1 2.3$\times$ slower: maximum occupancy per SM
+is not the same as minimum time when the grid is small.
+
+\newpage
+%==============================================================================
+\begin{thebibliography}{9}\small
+\bibitem{vaswani} A.~Vaswani et al., ``Attention Is All You Need'', 2017. \url{https://arxiv.org/abs/1706.03762}
+\bibitem{gelu} D.~Hendrycks, K.~Gimpel, ``Gaussian Error Linear Units (GELUs)'', 2016. \url{https://arxiv.org/abs/1606.08415}
+\bibitem{onlinesoftmax} M.~Milakov, N.~Gimelshein, ``Online normalizer calculation for softmax'', 2018. \url{https://arxiv.org/abs/1805.02867}
+\bibitem{flash} T.~Dao et al., ``FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness'', 2022. \url{https://arxiv.org/abs/2205.14135}
+\bibitem{ncu} NVIDIA, \textit{Nsight Compute Profiling Guide}. \url{https://docs.nvidia.com/nsight-compute/ProfilingGuide/}
+\bibitem{bestpractices} NVIDIA, \textit{CUDA C++ Best Practices Guide}. \url{https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/}
+\bibitem{roofline} Wikipedia, ``Roofline model''. \url{https://en.wikipedia.org/wiki/Roofline_model}
+\bibitem{tiling} Wikipedia, ``Loop nest optimization'' (tiling). \url{https://en.wikipedia.org/wiki/Loop_nest_optimization}
+\bibitem{banks} Wikipedia, ``Memory bank''. \url{https://en.wikipedia.org/wiki/Memory_bank}
+\bibitem{dvfs} Wikipedia, ``Dynamic frequency scaling''. \url{https://en.wikipedia.org/wiki/Dynamic_frequency_scaling}
+\bibitem{rtx30} Wikipedia, ``GeForce 30 series''. \url{https://en.wikipedia.org/wiki/GeForce_30_series}
+\bibitem{attention} Wikipedia, ``Attention (machine learning)''. \url{https://en.wikipedia.org/wiki/Attention_(machine_learning)}
+\end{thebibliography}
+
+\section*{Individual contributions}
+\textit{[To be confirmed by the group.]} Based on the commit history:
+\begin{itemize}
+  \item \textbf{Diogo Oliveira}: GELU V1 and V2, attention V1 and V2, integration of attention V2 in all
+        pipeline versions, occupancy-based block size (\texttt{launch\_config.h}), edge-case tests for the optimized kernels, benchmark script
+        \texttt{scripts/run\_all.ps1}, measurements on the RTX 3060 and this report.
+  \item \textbf{André Nunes}: residual, LayerNorm and softmax V1, pipeline versions V0--V7 with their
+        Google Tests, and the Linux benchmark script \texttt{scripts/bench\_pipeline.sh}.
+\end{itemize}
+
+\section*{Comments}
+\begin{itemize}
+  \item The official LaTeX template (\texttt{report/}) was not in our copy of the starter kit; the content
+        must be moved into it before submission.
+  \item All measurements were taken on a personal RTX 3060 under Windows, not on the cluster. The script
+        \texttt{scripts/run\_all.ps1} rebuilds the project and reruns every test and version in one command.
+  \item \texttt{nvprof}, used by \texttt{bench\_pipeline.sh}, does not support Ampere GPUs; metrics were
+        collected with Nsight Compute instead.
+  \item Parts of the code and of this report were prepared with the help of an AI assistant (Claude);
+        all results were produced and checked by running the code.
+\end{itemize}
+
+\end{document}
