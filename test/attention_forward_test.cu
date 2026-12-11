@@ -12,6 +12,11 @@
  *  - AttentionForwardV2.InterleavedQkvLayout: V2 reading Q/K/V from one
  *    interleaved [B, T, 3C] buffer (row stride 3C), as pipelines V5-V7 do.
  *  - AttentionForwardV2.RejectsUnsupportedHeadSize: invalid HS is refused.
+ *  - AttentionForwardV2.RejectsMisalignedQkv: strides or pointers that do not
+ *    allow float4 loads are refused.
+ *  - AttentionForwardV1Shapes: V1 on shapes whose grids take different
+ *    branches of block_size_for_grid().
+ *  - BlockSizeForGrid: the grid-aware block size used by the V1 launcher.
  */
 
 #include <cstdio>
@@ -22,6 +27,7 @@
 #include "project.h"
 #include "rng.h"
 #include "reference.h"
+#include "launch_config.h"
 
 namespace {
 
@@ -215,4 +221,100 @@ TEST(AttentionForwardV2, RejectsUnsupportedHeadSize) {
                 ::testing::ExitedWithCode(1), "HS must be a multiple of 32");
     EXPECT_EXIT(attention_forward_v2(nullptr, nullptr, nullptr, nullptr, 1, 4, 1, 160, 160, nullptr),
                 ::testing::ExitedWithCode(1), "HS must be a multiple of 32");
+}
+
+
+/**
+ * V2 reads Q, K and V with float4 loads, so the row stride and the three base
+ * pointers must be multiples of 4 floats. A misaligned call must stop with an
+ * error before any load (on real GPUs it would fault or read the wrong data).
+ */
+TEST(AttentionForwardV2, RejectsMisalignedQkv) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    DeviceBuffer buffer(1024);
+    float *base = buffer.get();
+    // Row stride not a multiple of 4.
+    EXPECT_EXIT(attention_forward_v2(base, base, base, base, 1, 4, 1, 64, 65, nullptr),
+                ::testing::ExitedWithCode(1), "multiples of 4 floats");
+    // Base pointer of k one float past a 16-byte boundary.
+    EXPECT_EXIT(attention_forward_v2(base, base, base + 1, base, 1, 4, 1, 64, 64, nullptr),
+                ::testing::ExitedWithCode(1), "multiples of 4 floats");
+}
+
+// ---------------------------------------------------------------------------
+// V1 (one thread per query) launched with the grid-aware block size: the
+// shapes below make block_size_for_grid() return a single warp, a mid-size
+// block and the occupancy maximum. The output is pre-filled with NaN.
+// ---------------------------------------------------------------------------
+
+class AttentionForwardV1Shapes : public ::testing::TestWithParam<AttentionShape> {};
+
+TEST_P(AttentionForwardV1Shapes, MatchesCpuReference) {
+    const AttentionShape shape = GetParam();
+    const int n = shape.elements();
+    std::srand(2468); // NOLINT(cert-msc51-cpp)
+    const HostCase host(shape);
+
+    DeviceBuffer d_q(n), d_k(n), d_v(n), d_out(n);
+    d_q.upload(host.q);
+    d_k.upload(host.k);
+    d_v.upload(host.v);
+    CUDA_CHECK(cudaMemset(d_out.get(), 0xFF, n * sizeof(float)));  // NaN pattern
+
+    attention_forward(1, d_out.get(), d_q.get(), d_k.get(), d_v.get(),
+                      shape.batch, shape.seq_len, shape.num_heads, shape.head_size);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const std::vector<float> out = d_out.download();
+    EXPECT_TRUE(check_tensor(out.data(), host.expected.data(), n, kTolerance, "attention_forward v1"));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    GridSizes, AttentionForwardV1Shapes,
+    ::testing::Values(
+        AttentionShape{1, 5, 1, 64},     // 5 threads: one warp, partial block
+        AttentionShape{2, 37, 4, 64},    // 296 threads: smaller than one block per SM
+        AttentionShape{16, 256, 12, 64}),// 49,152 threads: enough blocks for the occupancy maximum
+    [](const ::testing::TestParamInfo<AttentionShape> &info) {
+        const AttentionShape &s = info.param;
+        return "B" + std::to_string(s.batch) + "_T" + std::to_string(s.seq_len) +
+               "_NH" + std::to_string(s.num_heads) + "_HS" + std::to_string(s.head_size);
+    });
+
+// ---------------------------------------------------------------------------
+// block_size_for_grid() is a pure function, so it is tested with fixed inputs
+// (an RTX 3060 has 28 SMs; the occupancy API returns 768 for attention V1).
+// ---------------------------------------------------------------------------
+
+/** Reference shape: 4,096 threads on 28 SMs -> 64-thread blocks (64 blocks, >= 2 per SM). */
+TEST(BlockSizeForGrid, SmallGridShrinksBlockToFillSms) {
+    EXPECT_EQ(block_size_for_grid(768, 4096, 28), 64);
+}
+
+/** A grid that already has >= 2 blocks per SM keeps the occupancy maximum. */
+TEST(BlockSizeForGrid, LargeGridKeepsMaximumBlock) {
+    EXPECT_EQ(block_size_for_grid(768, 1 << 20, 28), 768);
+    EXPECT_EQ(block_size_for_grid(768, 768 * 56, 28), 768);   // exactly 2 blocks per SM
+}
+
+/** Fewer threads than SMs: the block never goes below one warp. */
+TEST(BlockSizeForGrid, TinyGridUsesOneWarp) {
+    EXPECT_EQ(block_size_for_grid(768, 5, 28), 32);
+    EXPECT_EQ(block_size_for_grid(768, 1, 28), 32);
+}
+
+/** Degenerate inputs (no threads, no SMs) return one warp instead of dividing by zero. */
+TEST(BlockSizeForGrid, DegenerateInputsReturnOneWarp) {
+    EXPECT_EQ(block_size_for_grid(768, 0, 28), 32);
+    EXPECT_EQ(block_size_for_grid(768, -10, 28), 32);
+    EXPECT_EQ(block_size_for_grid(768, 4096, 0), 32);
+}
+
+/** For every grid size the result is a multiple of 32 inside [32, max_block]. */
+TEST(BlockSizeForGrid, ResultIsAlwaysAValidBlockSize) {
+    for (int total = 1; total <= 200000; total += 997) {
+        const int block = block_size_for_grid(768, total, 28);
+        EXPECT_EQ(block % 32, 0) << "total " << total;
+        EXPECT_GE(block, 32) << "total " << total;
+        EXPECT_LE(block, 768) << "total " << total;
+    }
 }

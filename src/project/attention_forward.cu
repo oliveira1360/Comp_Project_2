@@ -9,6 +9,7 @@
 
 #include <cuda_runtime.h>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include "project.h"
@@ -79,15 +80,34 @@ __global__ static void attention_forward_kernel(float* out, const float* q, cons
 // `ld` is the row stride (in floats) of q, k and v: C for separate [B, T, C]
 // buffers, 3 * C when they are slices of one interleaved [B, T, 3C] QKV buffer
 // (pipelines V5-V7). `out` is always a contiguous [B, T, C] tensor.
+//
+// The head size is a template parameter: with HS known at compile time the
+// index math (i / HS, i % HS) becomes shifts, the loops are fully unrolled and
+// the shared-memory reads of the query are vectorized. On the reference shape
+// this cut the executed instructions by ~36% and the time by ~1/3 compared
+// with a runtime HS. attention_forward_v2() picks the instance (32, 64, 96, 128).
+//
+// Q, K and V are read from global memory as float4 (16 bytes per load), which
+// needs `ld` and the base pointers to be multiples of 4 floats.
 // ---------------------------------------------------------------------------
 constexpr int V2_TQ = 8;      // queries (= warps) per block
 constexpr int V2_TK = 32;     // keys per shared-memory tile (one per lane)
 constexpr int V2_MAX_HS = 128;
 
-__global__ static void attention_forward_kernel_v2(float* out, const float* q, const float* k, const float* v,
-                                                   int B, int T, int NH, int HS, int ld) {
+/** Dynamic shared memory of one V2 block: K and V tiles (padded rows) plus the block's queries. */
+constexpr size_t attention_v2_smem_bytes(int HS) {
+    return (2 * V2_TK * (HS + 1) + V2_TQ * HS) * sizeof(float);
+}
+
+template <int HS>
+__global__ static void attention_forward_kernel_v2(float* __restrict__ out, const float* __restrict__ q,
+                                                   const float* __restrict__ k, const float* __restrict__ v,
+                                                   int B, int T, int NH, int ld) {
+    static_assert(HS % 32 == 0 && HS <= V2_MAX_HS, "HS must be a multiple of 32 and <= V2_MAX_HS");
+    constexpr int ks = HS + 1;             // +1 padding: lanes read different K rows -> no bank conflicts
+    constexpr int nd = HS / 32;            // output dims per lane
+    constexpr int hs4 = HS / 4;            // float4 per row
     extern __shared__ float smem[];
-    const int ks = HS + 1;                 // +1 padding: lanes read different K rows -> no bank conflicts
     float* sK = smem;                      // [V2_TK][HS + 1]
     float* sV = sK + V2_TK * ks;           // [V2_TK][HS + 1]
     float* sQ = sV + V2_TK * ks;           // [V2_TQ][HS]
@@ -99,33 +119,42 @@ __global__ static void attention_forward_kernel_v2(float* out, const float* q, c
     const int lane = threadIdx.x % 32;
     const int t = q0 + warp;               // this warp's query
     const int C = NH * HS;                 // row stride of `out`
-    const int nd = HS / 32;                // output dims per lane
-    const float scale = 1.0f / sqrtf(static_cast<float>(HS));
+    const float scale = rsqrtf(static_cast<float>(HS));
 
     const size_t head_off = static_cast<size_t>(h) * HS;
 
-    // Load the block's queries into shared memory (coalesced).
-    for (int i = threadIdx.x; i < V2_TQ * HS; i += blockDim.x) {
-        const int row = i / HS, col = i % HS;
+    // Load the block's queries into shared memory (coalesced float4 loads; sQ rows are not padded).
+    for (int i = threadIdx.x; i < V2_TQ * hs4; i += blockDim.x) {
+        const int row = i / hs4, col = (i % hs4) * 4;
         const int tq = q0 + row;
-        sQ[i] = (tq < T) ? q[(static_cast<size_t>(b) * T + tq) * ld + head_off + col] : 0.0f;
+        float4 val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (tq < T) val = *reinterpret_cast<const float4*>(q + (static_cast<size_t>(b) * T + tq) * ld + head_off + col);
+        *reinterpret_cast<float4*>(sQ + row * HS + col) = val;
     }
 
     float m = -INFINITY;                   // running max of the scores
     float l = 0.0f;                        // running sum of exp(score - m)
-    float acc[V2_MAX_HS / 32] = {0.0f};    // running weighted sum of V (this lane's dims)
+    float acc[nd] = {};                    // running weighted sum of V (this lane's dims)
 
     // Causal: the last query of the block only needs keys 0 .. last_key.
     const int last_key = min(q0 + V2_TQ - 1, T - 1);
 
     for (int k0 = 0; k0 <= last_key; k0 += V2_TK) {
         __syncthreads();                   // previous tile no longer in use
-        for (int i = threadIdx.x; i < V2_TK * HS; i += blockDim.x) {
-            const int row = i / HS, col = i % HS;
+        // float4 global loads; the padded shared rows (HS + 1) are written one float at a time.
+        for (int i = threadIdx.x; i < V2_TK * hs4; i += blockDim.x) {
+            const int row = i / hs4, col = (i % hs4) * 4;
             const int key = k0 + row;
-            const size_t g = (static_cast<size_t>(b) * T + key) * ld + head_off + col;
-            sK[row * ks + col] = (key < T) ? k[g] : 0.0f;
-            sV[row * ks + col] = (key < T) ? v[g] : 0.0f;
+            float4 kv = make_float4(0.0f, 0.0f, 0.0f, 0.0f), vv = kv;
+            if (key < T) {
+                const size_t g = (static_cast<size_t>(b) * T + key) * ld + head_off + col;
+                kv = *reinterpret_cast<const float4*>(k + g);
+                vv = *reinterpret_cast<const float4*>(v + g);
+            }
+            float* dk = sK + row * ks + col;
+            float* dv = sV + row * ks + col;
+            dk[0] = kv.x; dk[1] = kv.y; dk[2] = kv.z; dk[3] = kv.w;
+            dv[0] = vv.x; dv[1] = vv.y; dv[2] = vv.z; dv[3] = vv.w;
         }
         __syncthreads();
 
@@ -136,6 +165,7 @@ __global__ static void attention_forward_kernel_v2(float* out, const float* q, c
         float score = -INFINITY;
         if (key <= t) {
             float dot = 0.0f;
+#pragma unroll
             for (int s = 0; s < HS; s++) dot += sQ[warp * HS + s] * sK[lane * ks + s];
             score = dot * scale;
         }
@@ -149,12 +179,14 @@ __global__ static void attention_forward_kernel_v2(float* out, const float* q, c
         float p_sum = p;
         for (int off = 16; off > 0; off >>= 1) p_sum += __shfl_xor_sync(0xffffffff, p_sum, off);
         l = l * corr + p_sum;
+#pragma unroll
         for (int i = 0; i < nd; i++) acc[i] *= corr;
 
         // 3. acc += p_j * V[j] for every valid key j of the tile.
         const int n_valid = min(V2_TK, t - k0 + 1);
         for (int j = 0; j < n_valid; j++) {
             const float pj = __shfl_sync(0xffffffff, p, j);
+#pragma unroll
             for (int i = 0; i < nd; i++) acc[i] += pj * sV[j * ks + lane + 32 * i];
         }
         m = m_new;
@@ -162,22 +194,41 @@ __global__ static void attention_forward_kernel_v2(float* out, const float* q, c
 
     if (t < T) {
         float* ot = out + (static_cast<size_t>(b) * T + t) * C + head_off;
+#pragma unroll
         for (int i = 0; i < nd; i++) ot[lane + 32 * i] = acc[i] / l;
     }
 }
 
+/** Launches the V2 instance compiled for head size HS. */
+template <int HS>
+static void launch_attention_v2(float* d_out, const float* d_q, const float* d_k, const float* d_v,
+                                int B, int T, int NH, int ld, cudaStream_t stream) {
+    const dim3 grid((T + V2_TQ - 1) / V2_TQ, NH, B);
+    attention_forward_kernel_v2<HS><<<grid, V2_TQ * 32, attention_v2_smem_bytes(HS), stream>>>(
+        d_out, d_q, d_k, d_v, B, T, NH, ld);
+}
+
+/** True when `ptr` can be read as float4 (16-byte aligned). */
+static bool is_float4_aligned(const float* ptr) {
+    return reinterpret_cast<uintptr_t>(ptr) % sizeof(float4) == 0;
+}
 
 void attention_forward_v2(float* d_out, const float* d_q, const float* d_k, const float* d_v,
                           const int B, const int T, const int NH, const int HS, const int ld,
                           cudaStream_t stream) {
-    if (HS % 32 != 0 || HS > V2_MAX_HS) {
-        std::cerr << "attention_forward v2: HS must be a multiple of 32 and <= " << V2_MAX_HS << std::endl;
+    if (ld % 4 != 0 || !is_float4_aligned(d_q) || !is_float4_aligned(d_k) || !is_float4_aligned(d_v)) {
+        std::cerr << "attention_forward v2: q, k, v and ld must be multiples of 4 floats (float4 loads)" << std::endl;
         std::exit(1);
     }
-    const dim3 grid((T + V2_TQ - 1) / V2_TQ, NH, B);
-    const int block = V2_TQ * 32;
-    const size_t smem = (2 * V2_TK * (HS + 1) + V2_TQ * HS) * sizeof(float);
-    attention_forward_kernel_v2<<<grid, block, smem, stream>>>(d_out, d_q, d_k, d_v, B, T, NH, HS, ld);
+    switch (HS) {
+        case 32:  launch_attention_v2<32>(d_out, d_q, d_k, d_v, B, T, NH, ld, stream); break;
+        case 64:  launch_attention_v2<64>(d_out, d_q, d_k, d_v, B, T, NH, ld, stream); break;
+        case 96:  launch_attention_v2<96>(d_out, d_q, d_k, d_v, B, T, NH, ld, stream); break;
+        case 128: launch_attention_v2<128>(d_out, d_q, d_k, d_v, B, T, NH, ld, stream); break;
+        default:
+            std::cerr << "attention_forward v2: HS must be a multiple of 32 and <= " << V2_MAX_HS << std::endl;
+            std::exit(1);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -191,12 +242,14 @@ void attention_forward(const int version, float* d_out, const float* d_q, const 
     }
     switch (version) {
         case 1: {
-            // Block size chosen once by the occupancy API (see launch_config.h).
-            // Note: on the RTX 3060 it picks 768 threads, so the 4,096 queries of the
-            // reference shape become only 6 blocks for 28 SMs (measured 3.0 ms with a
-            // fixed block of 128 vs. 7.0 ms with 768).
-            static const int block = occupancy_block_size(attention_forward_kernel);
+            // One thread per query, so the grid is small (4,096 threads on the reference
+            // shape). The occupancy API alone picks 768 threads -> 6 blocks for 28 SMs
+            // (7.0 ms); block_size_for_grid shrinks the block until every SM gets about
+            // two blocks, which gives 64 threads -> 64 blocks (2.8 ms, vs 3.0 ms with 128).
+            static const int max_block = occupancy_block_size(attention_forward_kernel);
+            static const int sm_count = device_sm_count();
             const int total = B * NH * T;
+            const int block = block_size_for_grid(max_block, total, sm_count);
             const int grid = (total + block - 1) / block;
             attention_forward_kernel<<<grid, block>>>(d_out, d_q, d_k, d_v, B, T, NH, HS);
             break;

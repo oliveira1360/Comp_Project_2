@@ -46,7 +46,7 @@ with GELU activation~\cite{gelu}: $B=8$, $T=128$, $C=256$, $NH=4$ ($HS=64$).
 
 \textbf{Correctness.} Every GPU version is compared with the provided CPU reference (\texttt{reference.cpp})
 through \texttt{check\_tensor} with the assignment's tolerances ($10^{-3}$ per kernel, $2\cdot10^{-2}$ for the
-whole block). The test suite has 41 Google Test cases and all of them pass, including edge cases
+whole block). The test suite has 50 Google Test cases and all of them pass, including edge cases
 for the optimized kernels (sequence lengths that are not multiples of the tile sizes, $T=1$,
 head sizes 32/96/128, element counts that are not multiples of 4).
 
@@ -144,8 +144,9 @@ interleaved QKV buffer through its row-stride parameter, and V6 records it insid
 \end{axis}
 \end{tikzpicture}
 \vspace{-0.2cm}
-\caption{Time per forward pass of each pipeline version (mean of 7 runs $\times$ 200 passes), attention V1 with its
-original block of 128 threads. The CPU reference takes \SI{528}{ms}.}
+\caption{Time per forward pass of each pipeline version (mean of 7 runs $\times$ 200 passes), with attention V1 at its
+original block of 128 threads and the first version of attention V2 (\SI{162}{\micro s}, before the tuning of
+Section~\ref{sec:v2tuning}). The CPU reference takes \SI{528}{ms}.}
 \label{fig:pipeline}
 \end{figure}
 
@@ -221,31 +222,45 @@ out[t][lane + 32 i] = acc[i] / l;
 
 \begin{table}[h]
 \centering\small
-\caption{Attention V1 vs.\ V2 (Nsight Compute, one launch, $B{=}8$, $T{=}128$, $NH{=}4$, $HS{=}64$).}
+\caption{Attention V1 vs.\ final V2 (Nsight Compute, median of 5 launches, $B{=}8$, $T{=}128$, $NH{=}4$, $HS{=}64$).
+V1 uses the grid-aware block of Section~\ref{sec:blocksize}.}
 \label{tab:attention}
 \begin{tabular}{lrrr}
 \toprule
 Metric & V1 (naive) & V2 (tiled) & Ratio \\
 \midrule
-Duration                                & \SI{3022}{\micro s} & \SI{162}{\micro s} & 18.7$\times$ \\
-Grid $\times$ block                     & 32 $\times$ 128     & 512 $\times$ 256   & \\
-Achieved occupancy                      & 6.9\,\%             & 73.6\,\%           & \\
-Global load instructions                & 2,621,440           & 172,032            & 15.2$\times$ \\
+Duration                                & \SI{2805}{\micro s} & \SI{93}{\micro s}  & 30$\times$ \\
+Grid $\times$ block                     & 64 $\times$ 64      & 512 $\times$ 256   & \\
+Achieved occupancy                      & 6.7\,\%             & 74.4\,\%           & \\
+Global load instructions                & 2,621,440           & 43,008             & 61$\times$ \\
 Load efficiency (bytes used / sector)   & 12.5\,\%            & 100\,\%            & \\
-L2 traffic                              & \SI{979.7}{MB}      & \SI{20.9}{MB}      & 47$\times$ \\
+L2 traffic                              & \SI{982.8}{MB}      & \SI{21.4}{MB}      & 46$\times$ \\
 Local memory loads + stores (spills)    & \SI{7.1}{MB}        & 0                  & \\
-SM throughput (\% of peak)              & 4.3\,\%             & 69.5\,\%           & \\
+SM throughput (\% of peak)              & 4.7\,\%             & 82.3\,\%           & \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 Table~\ref{tab:attention} links each design decision to a metric. Tiling and coalesced tile loads cut the
-L2 traffic by 47$\times$: in V1 every query re-reads all previous K and V rows from global memory with
+L2 traffic by 46$\times$: in V1 every query re-reads all previous K and V rows from global memory with
 12.5\,\% sector efficiency; in V2 each row is read once per block of 8 queries with full sectors. One warp per
 query gives 32$\times$ more threads (131,072 vs.\ 4,096), which raises occupancy from 7\,\% to 74\,\% and lets
 the SMs hide memory latency. The online softmax removes the local-memory spill. The kernel is now
-limited by SM throughput (70\,\%) rather than memory, and runs 17.5$\times$ faster in the cudaEvent timings
-(\SI{3.055}{ms} $\rightarrow$ \SI{0.175}{ms}, 71$\times$ faster than the CPU).
+limited by SM throughput (82\,\%) rather than memory. The first version of V2 took \SI{162}{\micro s} (18.7$\times$
+faster than V1); after the tuning below it takes \SI{93}{\micro s}, 30$\times$ faster than V1 in Nsight Compute and
+29$\times$ in the cudaEvent timings (\SI{3.12}{ms} $\rightarrow$ \SI{0.107}{ms}, 117$\times$ faster than the CPU).
+
+\subsection{Tuning attention V2}\label{sec:v2tuning}
+We tried several changes on a standalone copy of V2 (with \texttt{\_\_restrict\_\_} and an unrolled dot product,
+\SI{151}{\micro s}), each checked against the CPU reference and timed with Nsight Compute. Fewer or more
+queries per block did not help (4, 16 and 32 queries: 189, 152 and \SI{164}{\micro s}; with 4 the shared memory
+limits occupancy to 39\,\%), nor did the fast \texttt{\_\_expf} (\SI{148}{\micro s}) or launching the heaviest
+causal blocks first (\SI{149}{\micro s}). Two changes did: reading the K/V tiles with \texttt{float4} loads
+(\SI{141}{\micro s}, $-7$\,\%) and making the head size a template parameter (\SI{100}{\micro s}, $-34$\,\%). With $HS$
+known at compile time, \texttt{i / HS} and \texttt{i \% HS} become shifts, the loops are fully unrolled and the
+shared-memory reads of the query are vectorized: executed instructions drop by 36\,\% and shared loads by 43\,\%.
+The final V2 keeps both: the launcher dispatches to instances for $HS \in \{32, 64, 96, 128\}$ and rejects
+strides or pointers that are not multiples of 4 floats, which the \texttt{float4} loads need.
 
 \subsection{Block size from the occupancy API}\label{sec:blocksize}
 The GELU (V1, V2) and attention V1 launchers no longer hard-code the block size. They call the CUDA
@@ -256,15 +271,16 @@ threads for all three kernels. Table~\ref{tab:blocksize} compares it with fixed 
 
 \begin{table}[h]
 \centering\small
-\caption{Kernel time vs.\ block size (Nsight Compute, median of 5 launches). Bold: size chosen by the API.}
+\caption{Kernel time vs.\ block size (Nsight Compute, median of 5--8 launches, standalone copies of the kernels).
+Bold: size chosen by the occupancy API.}
 \label{tab:blocksize}
-\begin{tabular}{lrrrrr}
+\begin{tabular}{lrrrrrrr}
 \toprule
-Block size & 128 & 256 & 512 & \textbf{768} & 1024 \\
+Block size & 32 & 64 & 128 & 256 & 512 & \textbf{768} & 1024 \\
 \midrule
-GELU V1 (\si{\micro s})          & 24.3 & 24.3 & 24.6 & \textbf{25.0} & 29.0 \\
-GELU V2 (\si{\micro s})          & 23.3 & 23.3 & 23.4 & \textbf{23.4} & 23.7 \\
-Attention V1 (ms)                 & 3.02 &  --  &  --  & \textbf{7.04} &  --  \\
+GELU V1 (\si{\micro s})  &  --  &  --  & 24.3 & 24.3 & 24.6 & \textbf{25.0} & 29.0 \\
+GELU V2 (\si{\micro s})  &  --  &  --  & 23.3 & 23.3 & 23.4 & \textbf{23.4} & 23.7 \\
+Attention V1 (ms)         & 3.38 & 2.79 & 3.02 & 4.45 &  --  & \textbf{9.05} &  --  \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -272,11 +288,12 @@ Attention V1 (ms)                 & 3.02 &  --  &  --  & \textbf{7.04} &  --  \\
 For GELU the choice makes no difference: any size from 128 to 768 gives the same time, as expected for a
 memory-bound kernel, and only 1024 hurts V1 (achieved occupancy drops to 56\,\%). Both 256 and 768 reach
 100\,\% theoretical occupancy; the API returns the larger one, whose achieved occupancy is lower
-(74\,\% vs.\ 83\,\%). For attention V1 the API is 2.3$\times$ slower. The kernel has only 4,096 threads, so
+(74\,\% vs.\ 83\,\%). For attention V1 the API is 2.3--3$\times$ slower (7.0--9.1 ms against 3.0 ms with 128, depending on the run). The kernel has only 4,096 threads, so
 768-thread blocks give 6 blocks for 28 SMs: 22 SMs stay idle and the active-SM ratio falls to 19\,\%. The API
-maximizes occupancy \emph{per SM} but does not know how many threads the grid has. The comparisons in the
-rest of this report use the original block of 128 for attention V1; with the API block its baseline would be
-\SI{8.4}{ms} and the speed-up of V2 would look larger than what tiling actually achieves. Attention V2 keeps
+maximizes occupancy \emph{per SM} but does not know how many threads the grid has. The attention V1 launcher
+therefore uses \texttt{block\_size\_for\_grid}: it starts from the API value and shrinks the block (in whole warps)
+until the grid has at least two blocks per SM. On the reference shape this gives 64 threads and 64 blocks,
+the fastest size of the sweep (\SI{2.80}{ms}, 7\,\% faster than the original 128). Large grids keep the API value. Attention V2 keeps
 its block of 256 threads because the block size is part of the algorithm (8 warps for 8 queries).
 
 \subsection{Residual, LayerNorm and softmax}
@@ -291,12 +308,12 @@ kernel in the pipeline (25\,\% of a pass), so it is the next step.
 \section{Conclusions}
 The block runs in \SI{0.646}{ms} on the GPU against \SI{528}{ms} for the CPU reference. Almost all of the
 improvement over the base GPU pipeline (\SI{3.42}{ms}) came from one kernel: attention was 85\,\% of the
-pass and shared-memory tiling made it 17.5$\times$ faster. The stream-level optimizations of Phase~2 saved
+pass and shared-memory tiling made it 18.7$\times$ faster (30$\times$ after fixing the head size at compile time). The stream-level optimizations of Phase~2 saved
 at most 13\,\% while attention dominated, and the versions that only add overlap (V1--V4) were slower than
 the baseline in both cases; the versions that remove work (copies, launches) were the only ones that paid off. GELU vectorization confirmed the roofline
 argument: a kernel already at 88\,\% of the memory bandwidth cannot improve by changing its instructions.
-The occupancy API gave no gain for GELU and made attention V1 2.3$\times$ slower: maximum occupancy per SM
-is not the same as minimum time when the grid is small.
+The occupancy API gave no gain for GELU and made attention V1 several times slower: maximum occupancy per SM
+is not the same as minimum time when the grid is small, so the block size must also account for the grid.
 
 \newpage
 %==============================================================================
@@ -319,7 +336,7 @@ is not the same as minimum time when the grid is small.
 \textit{[To be confirmed by the group.]} Based on the commit history:
 \begin{itemize}
   \item \textbf{Diogo Oliveira}: GELU V1 and V2, attention V1 and V2, integration of attention V2 in all
-        pipeline versions, occupancy-based block size (\texttt{launch\_config.h}), edge-case tests for the optimized kernels, benchmark script
+        pipeline versions, occupancy- and grid-aware block size (\texttt{launch\_config.h}), tuning of attention V2, edge-case tests for the optimized kernels, benchmark script
         \texttt{scripts/run\_all.ps1}, measurements on the RTX 3060 and this report.
   \item \textbf{André Nunes}: residual, LayerNorm and softmax V1, pipeline versions V0--V7 with their
         Google Tests, and the Linux benchmark script \texttt{scripts/bench\_pipeline.sh}.
