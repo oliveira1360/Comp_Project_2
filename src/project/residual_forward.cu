@@ -12,6 +12,9 @@ void residual_forward(const int version, float* d_out, const float* d_a,
         case 1:
             residual_forward_v1(d_out, d_a, d_b, N, stream);
             break;
+        case 2:
+            residual_forward_v2(d_out, d_a, d_b, N, stream);
+            break;
 
         default:
             std::cerr << "Unknown version number " << version << std::endl;

@@ -1,4 +1,6 @@
+#include <cmath>
 #include <cstdio>
+#include <vector>
 #include <gtest/gtest.h>
 
 #include "project.h"
@@ -52,4 +54,38 @@ TEST(ResidualForward, V1) {
     constexpr auto version = 1;
     residual_forward_test(version);
 }
+
+TEST(ResidualForward, V2) {
+    constexpr auto version = 2;
+    residual_forward_test(version);
+}
+
+class ResidualV2Sizes : public ::testing::TestWithParam<int> {};
+
+TEST_P(ResidualV2Sizes, MatchesCpuReference) {
+    const int n = GetParam();
+    std::srand(77); // NOLINT(cert-msc51-cpp)
+    std::vector<float> h_a(n), h_b(n), h_out(n), h_ref(n);
+    fill_random(h_a.data(), n, -2.0f, 2.0f);
+    fill_random(h_b.data(), n, -2.0f, 2.0f);
+    residual_forward_cpu(h_ref.data(), h_a.data(), h_b.data(), n);
+
+    float *d_a, *d_b, *d_out;
+    CUDA_CHECK(cudaMalloc(&d_a, n * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_b, n * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out, n * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(d_a, h_a.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_b, h_b.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemset(d_out, 0xFF, n * sizeof(float))); // NaN sentinel
+
+    residual_forward(2, d_out, d_a, d_b, n);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, n * sizeof(float), cudaMemcpyDeviceToHost));
+    for (float v : h_out) ASSERT_TRUE(std::isfinite(v));
+    EXPECT_TRUE(check_tensor(h_out.data(), h_ref.data(), n, 1e-4f, "residual_forward v2"));
+
+    cudaFree(d_a); cudaFree(d_b); cudaFree(d_out);
+}
+
+INSTANTIATE_TEST_SUITE_P(TailSizes, ResidualV2Sizes, ::testing::Values(1, 3, 4, 5, 1023, 1025, (1 << 20) + 3));
 
