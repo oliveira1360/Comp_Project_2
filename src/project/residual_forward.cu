@@ -3,23 +3,14 @@
 #include <cstdlib>
 #include <iostream>
 #include "project.h"
-
-__global__ static void residual_forward_kernel(float* out, const float* a, const float* b, int N) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < N) {
-        out[idx] = a[idx] + b[idx];
-    }
-}
-
+#include "residual/residual_v1_base.cuh"
+#include "residual/residual_v2.cuh"
 
 void residual_forward(const int version, float* d_out, const float* d_a,
                       const float* d_b, const int N, cudaStream_t stream) {
-    constexpr int block = 256; // TODO: test with other values
-    const int grid = (N + block - 1) / block;
-
     switch (version) {
         case 1:
-            residual_forward_kernel<<<grid, block, 0, stream>>>(d_out, d_a, d_b, N);
+            residual_forward_v1(d_out, d_a, d_b, N, stream);
             break;
 
         default:
