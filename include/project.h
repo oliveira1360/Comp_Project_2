@@ -46,8 +46,9 @@ void layernorm_forward(int version, float* d_out, const float* d_inp,
 void softmax_forward(int version, float* d_out, const float* d_inp, int rows, int C);
 
 // q, k, v, d_out: device pointers, layout [B, T, NH, HS] contiguous
-// (== [B, T, C] with C = NH*HS). T must not exceed MAX_T in
-// attention_forward.cu (bump it there if you need a longer sequence).
+// (== [B, T, C] with C = NH*HS). Version 1 needs T <= MAX_T in
+// attention_forward.cu (bump it there if you need a longer sequence);
+// version 2 has no limit on T. Any dimension equal to 0 is a no-op.
 void attention_forward(int version, float* d_out, const float* d_q, const float* d_k,
                         const float* d_v, int B, int T, int NH, int HS);
 

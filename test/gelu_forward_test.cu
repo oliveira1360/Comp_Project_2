@@ -4,6 +4,8 @@
  *  - Gelu.V1 / Gelu.V2: 1M elements, checked and timed (numbers used in the report).
  *  - GeluV2Sizes: V2 on sizes that are not a multiple of 4, where the last
  *    N % 4 elements are handled by the scalar tail instead of a float4.
+ *  - GeluInputs: N = 0 is a no-op, negative N is refused, V2 refuses pointers
+ *    that are not 16-byte aligned while V1 (scalar accesses) accepts them.
  *  - LaunchConfig: the occupancy-based block size used by the launchers.
  */
 
@@ -101,6 +103,75 @@ TEST_P(GeluV2Sizes, MatchesCpuReference) {
 }
 
 INSTANTIATE_TEST_SUITE_P(TailSizes, GeluV2Sizes, ::testing::Values(1, 3, 4, 5, 1023, 1025, (1 << 20) + 3));
+// ---------------------------------------------------------------------------
+// Input validation of gelu_forward().
+// ---------------------------------------------------------------------------
+
+/**
+ * N = 0 means there is nothing to compute: no kernel may be launched (a grid of
+ * 0 blocks is an invalid launch) and the output must stay untouched.
+ */
+TEST(GeluInputs, EmptyInputIsNoOp) {
+    constexpr int kSentinelCount = 8;
+    const std::vector<float> sentinel(kSentinelCount, 42.0f);
+    float *d_inp, *d_out;
+    CUDA_CHECK(cudaMalloc(&d_inp, kSentinelCount * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out, kSentinelCount * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(d_out, sentinel.data(), kSentinelCount * sizeof(float), cudaMemcpyHostToDevice));
+
+    for (const int version : {1, 2}) gelu_forward(version, d_out, d_inp, 0);
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+
+    std::vector<float> after(kSentinelCount);
+    CUDA_CHECK(cudaMemcpy(after.data(), d_out, kSentinelCount * sizeof(float), cudaMemcpyDeviceToHost));
+    EXPECT_EQ(after, sentinel);
+    cudaFree(d_inp);
+    cudaFree(d_out);
+}
+
+/** A negative element count is a caller bug and stops with an error. */
+TEST(GeluInputs, RejectsNegativeSize) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    for (const int version : {1, 2})
+        EXPECT_EXIT(gelu_forward(version, nullptr, nullptr, -1), ::testing::ExitedWithCode(1), "must not be negative");
+}
+
+/**
+ * V2 reads and writes float4, which needs 16-byte aligned pointers. A pointer one
+ * float past an aligned address (input or output) must stop with a clear error
+ * before the launch instead of faulting inside the kernel.
+ */
+TEST(GeluInputs, V2RejectsMisalignedPointers) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    float *buffer;
+    CUDA_CHECK(cudaMalloc(&buffer, 64 * sizeof(float)));   // cudaMalloc memory is 256-byte aligned
+    EXPECT_EXIT(gelu_forward(2, buffer, buffer + 1, 16), ::testing::ExitedWithCode(1), "16-byte aligned");
+    EXPECT_EXIT(gelu_forward(2, buffer + 1, buffer, 16), ::testing::ExitedWithCode(1), "16-byte aligned");
+    cudaFree(buffer);
+}
+
+/** V1 uses scalar accesses, so the same misaligned pointers are valid and give the CPU result. */
+TEST(GeluInputs, V1AcceptsMisalignedPointers) {
+    constexpr int n = 1001;
+    std::srand(55); // NOLINT(cert-msc51-cpp)
+    std::vector<float> h_inp(n), h_ref(n), h_out(n);
+    fill_random(h_inp.data(), n, -3.0f, 3.0f);
+    gelu_forward_cpu(h_ref.data(), h_inp.data(), n);
+
+    float *d_inp, *d_out;
+    CUDA_CHECK(cudaMalloc(&d_inp, (n + 1) * sizeof(float)));
+    CUDA_CHECK(cudaMalloc(&d_out, (n + 1) * sizeof(float)));
+    CUDA_CHECK(cudaMemcpy(d_inp + 1, h_inp.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+
+    gelu_forward(1, d_out + 1, d_inp + 1, n);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(h_out.data(), d_out + 1, n * sizeof(float), cudaMemcpyDeviceToHost));
+    EXPECT_TRUE(check_tensor(h_out.data(), h_ref.data(), n, 1e-3f, "gelu_forward v1 (misaligned)"));
+    cudaFree(d_inp);
+    cudaFree(d_out);
+}
+
 // ---------------------------------------------------------------------------
 // occupancy_block_size() (launch_config.h), used by the GELU and attention V1
 // launchers to pick their block size.

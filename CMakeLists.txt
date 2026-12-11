@@ -69,6 +69,7 @@ set(KERNEL_SRCS
 
 add_executable(block_forward
         src/assemble/block_forward.cu
+        src/assemble/block_forward/pipeline_kernels.cu
         src/assemble/block_forward/pipeline_v0_base.cu
         src/assemble/block_forward/pipeline_v1_async_copy.cu
         src/assemble/block_forward/pipeline_v2_qkv_streams.cu

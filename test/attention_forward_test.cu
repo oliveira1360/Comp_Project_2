@@ -8,7 +8,8 @@
  *    also prints the average time per launch used in the report.
  *  - AttentionForwardV2Shapes: V2 on shapes that do not match its tile sizes
  *    (T not a multiple of 8 or 32, a single token, other head sizes), which
- *    exercise the partial query group, the partial K/V tile and the causal mask.
+ *    exercise the partial query group, the partial K/V tile and the causal mask,
+ *    and on sequences longer than MAX_T (V2 has no limit on T).
  *  - AttentionForwardV2.InterleavedQkvLayout: V2 reading Q/K/V from one
  *    interleaved [B, T, 3C] buffer (row stride 3C), as pipelines V5-V7 do.
  *  - AttentionForwardV2.RejectsUnsupportedHeadSize: invalid HS is refused.
@@ -16,6 +17,8 @@
  *    allow float4 loads are refused.
  *  - AttentionForwardV1Shapes: V1 on shapes whose grids take different
  *    branches of block_size_for_grid().
+ *  - AttentionForwardV1.RejectsSequenceLongerThanMaxT: V1 refuses T > MAX_T.
+ *  - AttentionForwardInputs: empty shapes are a no-op, negative ones are refused.
  *  - BlockSizeForGrid: the grid-aware block size used by the V1 launcher.
  */
 
@@ -171,7 +174,9 @@ INSTANTIATE_TEST_SUITE_P(
         AttentionShape{1, 256, 4, 64},   // T = MAX_T: eight full K/V tiles
         AttentionShape{2, 77, 3, 32},    // HS = 32: one output dimension per lane
         AttentionShape{2, 65, 2, 128},   // HS = 128: largest supported head size
-        AttentionShape{1, 8, 1, 96}),    // HS = 96: three dimensions per lane
+        AttentionShape{1, 8, 1, 96},     // HS = 96: three dimensions per lane
+        AttentionShape{1, 512, 2, 64},   // T = 2 * MAX_T: only V1 is limited by MAX_T
+        AttentionShape{1, 1000, 1, 64}), // long T, not a multiple of 8 or 32
     [](const ::testing::TestParamInfo<AttentionShape> &info) {
         const AttentionShape &s = info.param;
         return "B" + std::to_string(s.batch) + "_T" + std::to_string(s.seq_len) +
@@ -239,6 +244,55 @@ TEST(AttentionForwardV2, RejectsMisalignedQkv) {
     // Base pointer of k one float past a 16-byte boundary.
     EXPECT_EXIT(attention_forward_v2(base, base, base + 1, base, 1, 4, 1, 64, 64, nullptr),
                 ::testing::ExitedWithCode(1), "multiples of 4 floats");
+}
+
+/**
+ * V1 keeps the scores of one query in a local array of MAX_T (256) floats, so a
+ * longer sequence must stop with an error instead of writing past the array.
+ * The check runs before any launch, so no device buffers are needed.
+ */
+TEST(AttentionForwardV1, RejectsSequenceLongerThanMaxT) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(attention_forward(1, nullptr, nullptr, nullptr, nullptr, 1, 257, 1, 64),
+                ::testing::ExitedWithCode(1), "exceeds MAX_T");
+}
+
+// ---------------------------------------------------------------------------
+// Input validation shared by V1 and V2.
+// ---------------------------------------------------------------------------
+
+/**
+ * A dimension equal to 0 means there is nothing to compute. Both versions must
+ * return without launching a kernel (a grid with 0 blocks is an invalid launch
+ * and would leave a CUDA error behind) and without touching the output.
+ */
+TEST(AttentionForwardInputs, EmptyShapeIsNoOp) {
+    constexpr int kSentinelCount = 16;
+    const std::vector<float> sentinel(kSentinelCount, 42.0f);
+    DeviceBuffer d_out(kSentinelCount), d_qkv(kSentinelCount);
+    d_out.upload(sentinel);
+    float *out = d_out.get(), *qkv = d_qkv.get();
+
+    const AttentionShape empty_shapes[] = {{0, 4, 1, 64}, {1, 0, 1, 64}, {1, 4, 0, 64}, {1, 4, 1, 0}};
+    for (const AttentionShape &s : empty_shapes) {
+        for (const int version : {1, 2})
+            attention_forward(version, out, qkv, qkv, qkv, s.batch, s.seq_len, s.num_heads, s.head_size);
+        attention_forward_v2(out, qkv, qkv, qkv, s.batch, s.seq_len, s.num_heads, s.head_size, 64, nullptr);
+    }
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+    EXPECT_EQ(d_out.download(), sentinel);   // output left untouched
+}
+
+/** Negative dimensions are a caller bug: both entry points stop with an error. */
+TEST(AttentionForwardInputs, RejectsNegativeDimensions) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(attention_forward(1, nullptr, nullptr, nullptr, nullptr, 1, -4, 1, 64),
+                ::testing::ExitedWithCode(1), "must not be negative");
+    EXPECT_EXIT(attention_forward(2, nullptr, nullptr, nullptr, nullptr, -1, 4, 1, 64),
+                ::testing::ExitedWithCode(1), "must not be negative");
+    EXPECT_EXIT(attention_forward_v2(nullptr, nullptr, nullptr, nullptr, 1, 4, -2, 64, 64, nullptr),
+                ::testing::ExitedWithCode(1), "must not be negative");
 }
 
 // ---------------------------------------------------------------------------

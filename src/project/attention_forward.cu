@@ -9,7 +9,6 @@
 
 #include <cuda_runtime.h>
 #include <cmath>
-#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include "project.h"
@@ -208,14 +207,24 @@ static void launch_attention_v2(float* d_out, const float* d_q, const float* d_k
         d_out, d_q, d_k, d_v, B, T, NH, ld);
 }
 
-/** True when `ptr` can be read as float4 (16-byte aligned). */
-static bool is_float4_aligned(const float* ptr) {
-    return reinterpret_cast<uintptr_t>(ptr) % sizeof(float4) == 0;
+/**
+ * Validates the attention dimensions shared by V1 and V2. Negative values stop the
+ * program with an error; returns false when one of them is 0, because then there is
+ * nothing to compute (and a grid with 0 blocks would be an invalid launch).
+ */
+static bool attention_has_work(const char* caller, const int B, const int T, const int NH, const int HS) {
+    if (B < 0 || T < 0 || NH < 0 || HS < 0) {
+        std::cerr << caller << ": B, T, NH and HS must not be negative (got B=" << B << ", T=" << T
+                  << ", NH=" << NH << ", HS=" << HS << ")" << std::endl;
+        std::exit(1);
+    }
+    return B > 0 && T > 0 && NH > 0 && HS > 0;
 }
 
 void attention_forward_v2(float* d_out, const float* d_q, const float* d_k, const float* d_v,
                           const int B, const int T, const int NH, const int HS, const int ld,
                           cudaStream_t stream) {
+    if (!attention_has_work("attention_forward v2", B, T, NH, HS)) return;
     if (ld % 4 != 0 || !is_float4_aligned(d_q) || !is_float4_aligned(d_k) || !is_float4_aligned(d_v)) {
         std::cerr << "attention_forward v2: q, k, v and ld must be multiples of 4 floats (float4 loads)" << std::endl;
         std::exit(1);
@@ -235,13 +244,15 @@ void attention_forward_v2(float* d_out, const float* d_q, const float* d_k, cons
 
 void attention_forward(const int version, float* d_out, const float* d_q, const float* d_k,
                         const float* d_v, const int B, const int T, const int NH, const int HS) {
-    if (T > MAX_T) {
-        std::cerr << "attention_forward: T=" << T << " exceeds MAX_T=" << MAX_T
-                  << ", bump MAX_T in attention_forward.cu" << std::endl;
-        std::exit(1);
-    }
+    if (!attention_has_work("attention_forward", B, T, NH, HS)) return;
     switch (version) {
         case 1: {
+            // V1 keeps the scores of one query in a local array of MAX_T floats; V2 has no such limit.
+            if (T > MAX_T) {
+                std::cerr << "attention_forward v1: T=" << T << " exceeds MAX_T=" << MAX_T
+                          << ", bump MAX_T in attention_forward.cu or use version 2" << std::endl;
+                std::exit(1);
+            }
             // One thread per query, so the grid is small (4,096 threads on the reference
             // shape). The occupancy API alone picks 768 threads -> 6 blocks for 28 SMs
             // (7.0 ms); block_size_for_grid shrinks the block until every SM gets about

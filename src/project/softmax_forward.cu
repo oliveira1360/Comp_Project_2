@@ -4,35 +4,30 @@
 // of what this op costs inside the actual attention computation.
 
 #include <cuda_runtime.h>
-#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include "project.h"
-
-
-__global__ static void softmax_forward_kernel(float* out, const float* inp, int rows, int C) {
-    const int row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row < rows) {
-        const float* x = inp + row * C;
-        float* y = out + row * C;
-        float maxv = x[0];
-        for (int c = 1; c < C; c++) if (x[c] > maxv) maxv = x[c];
-        float sum = 0.0f;
-        for (int c = 0; c < C; c++) {
-            const float e = expf(x[c] - maxv);
-            y[c] = e;
-            sum += e;
-        }
-        for (int c = 0; c < C; c++) y[c] /= sum;
-    }
-}
+#include "softmax/softmax_v1_base.cuh"
+#include "softmax/softmax_v2.cuh"
+#include "softmax/softmax_v3.cuh"
+#include "softmax/softmax_v4.cuh"
 
 void softmax_forward(const int version, float* d_out, const float* d_inp, const int rows, const int C) {
     switch (version) {
         case 1: {
-            int block = 128;
-            int grid = (rows + block - 1) / block;
-            softmax_forward_kernel<<<grid, block>>>(d_out, d_inp, rows, C);
+            softmax_forward_v1(d_out, d_inp, rows, C);
+            break;
+        }
+        case 2: {
+            softmax_forward_v2(d_out, d_inp, rows, C);
+            break;
+        }
+        case 3: {
+            softmax_forward_v3(d_out, d_inp, rows, C);
+            break;
+        }
+        case 4: {
+            softmax_forward_v4(d_out, d_inp, rows, C);
             break;
         }
         default:

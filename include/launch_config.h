@@ -4,6 +4,7 @@
 // Launch-configuration helpers shared by the kernel launchers.
 // Include only from .cu files (needs the CUDA runtime).
 
+#include <cstdint>
 #include <cuda_runtime.h>
 #include "project.h"
 
@@ -63,6 +64,15 @@ constexpr int block_size_for_grid(int max_block, int total_threads, int sm_count
     if ((total_threads + max_block - 1) / max_block >= target_blocks) return max_block;
     const int block = (total_threads / target_blocks) / kWarpSize * kWarpSize;
     return block < kWarpSize ? kWarpSize : block;
+}
+
+/**
+ * True when `ptr` can be read or written as float4, i.e. it is 16-byte aligned.
+ * Kernels that use float4 accesses (GELU V2, attention V2) check their pointers
+ * with this before the launch, because a misaligned float4 access faults on the GPU.
+ */
+inline bool is_float4_aligned(const void* ptr) {
+    return reinterpret_cast<uintptr_t>(ptr) % sizeof(float4) == 0;
 }
 
 #endif // COMPAR2627_LAUNCH_CONFIG_H

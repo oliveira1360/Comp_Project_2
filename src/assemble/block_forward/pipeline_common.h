@@ -42,6 +42,10 @@ static constexpr float EPS = 1e-5f;
 // the clocks ramped up and the results varied by up to 10x between runs.
 static constexpr int GPU_REPS = 200;
 
+// Named CUDA stream and flag constants to avoid magic `0` literals in API calls.
+static constexpr cudaStream_t STREAM_ZERO = nullptr;
+static constexpr unsigned int DEFAULT_CUDA_FLAGS = 0u;
+
 // Input tensor and read-only weights shared by host (CPU) and device (GPU) paths.
 struct Params {
     float *x;
@@ -103,6 +107,31 @@ enum class AttentionKernel : int {
     Naive = 1,  // one thread per query, scores in local memory (attention V1)
     Tiled = 2,  // shared-memory K/V tiles, one warp per query (attention V2)
 };
+
+// Stream-aware overloads of src/project/* launchers (defined alongside their
+// original Stream 0 signatures without altering include/project.h).
+void gelu_forward(int version, float *d_out, const float *d_inp, int N, cudaStream_t stream);
+void residual_forward(int version, float *d_out, const float *d_a, const float *d_b,
+                      int N, cudaStream_t stream);
+void layernorm_forward(int version, float *d_out, const float *d_inp,
+                       const float *d_weight, const float *d_bias,
+                       int rows, int C, float eps, cudaStream_t stream);
+
+// Cap pipeline kernel_version to ops that only implement V1/V2 (so -k 3 selects
+// LayerNorm V3 while GELU and Residual use their V2 float4 kernels).
+static inline int gelu_version_for(int version) { return (version >= 2) ? 2 : 1; }
+static inline int residual_version_for(int version) { return (version >= 2) ? 2 : 1; }
+
+// Shared pipeline-specific kernels (defined once in pipeline_kernels.cu).
+void fused_residual_layernorm_forward(float *resid_out, float *ln_out,
+                                      const float *a, const float *b,
+                                      const float *weight, const float *bias,
+                                      int rows, int channels, float eps,
+                                      int block_size, cudaStream_t stream);
+void attention_strided_qkv_naive_forward(float *out, const float *qkv,
+                                         int batch, int seq_len,
+                                         int num_heads, int head_size,
+                                         cudaStream_t stream);
 
 // Pipeline version entry points. Each copies inputs/weights to the GPU, runs one
 // untimed warm-up pass, times GPU_REPS forward passes with cudaEvents, and

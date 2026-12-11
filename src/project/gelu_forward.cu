@@ -37,20 +37,31 @@ __global__ static void gelu_forward_kernel_v2(float* out, const float* inp, int 
 }
 
 
-void gelu_forward(const int version, float* d_out, const float* d_inp, const int N) {
+void gelu_forward(const int version, float* d_out, const float* d_inp,
+                  const int N, cudaStream_t stream) {
+    if (N < 0) {
+        std::cerr << "gelu_forward: N must not be negative (got " << N << ")" << std::endl;
+        std::exit(1);
+    }
+    if (N == 0) return;  // nothing to compute; a grid of 0 blocks is an invalid launch
+
     switch (version) {
         case 1: {
             // Block size chosen once by the occupancy API (see launch_config.h).
             static const int block = occupancy_block_size(gelu_forward_kernel);
             const int grid = (N + block - 1) / block;
-            gelu_forward_kernel<<<grid, block>>>(d_out, d_inp, N);
+            gelu_forward_kernel<<<grid, block, 0, stream>>>(d_out, d_inp, N);
             break;
         }
         case 2: {
+            if (!is_float4_aligned(d_inp) || !is_float4_aligned(d_out)) {
+                std::cerr << "gelu_forward v2: input and output must be 16-byte aligned (float4 accesses)" << std::endl;
+                std::exit(1);
+            }
             static const int block = occupancy_block_size(gelu_forward_kernel_v2);
             const int threads = (N + 3) / 4;                   // one thread per float4 (rounded up)
             const int grid = (threads + block - 1) / block;
-            gelu_forward_kernel_v2<<<grid, block>>>(d_out, d_inp, N);
+            gelu_forward_kernel_v2<<<grid, block, 0, stream>>>(d_out, d_inp, N);
             break;
         }
 
@@ -59,6 +70,10 @@ void gelu_forward(const int version, float* d_out, const float* d_inp, const int
             std::exit(1);
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void gelu_forward(const int version, float* d_out, const float* d_inp, const int N) {
+    gelu_forward(version, d_out, d_inp, N, nullptr);
 }
 
 
