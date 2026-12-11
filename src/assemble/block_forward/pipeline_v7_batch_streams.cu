@@ -94,7 +94,7 @@ struct GpuBuffersV7 {
     linear_forward_cublas(cublas, ffn_buf_s, tmp_a_s, d.ffn1_w, ROWS_CHUNK, C, FFN);
     gelu_forward(2, ffn_buf_s, ffn_buf_s, ROWS_CHUNK * FFN, stream);
     linear_forward_cublas(cublas, tmp_b_s, ffn_buf_s, d.ffn2_w, ROWS_CHUNK, FFN, C);
-    residual_forward(version, tmp_a_s, resid1_s, tmp_b_s, ROWS_CHUNK * C, stream);
+    residual_forward(residual_version_for(version), tmp_a_s, resid1_s, tmp_b_s, ROWS_CHUNK * C, stream);
 }
 
 } // namespace

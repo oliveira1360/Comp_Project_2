@@ -76,7 +76,7 @@ void enqueue_v6_ops(int version, AttentionKernel attention,
     linear_forward_cublas(cublas, b.ffn_buf, b.tmp_a, d.ffn1_w, ROWS, C, FFN);
     gelu_forward(2, b.ffn_buf, b.ffn_buf, ROWS * FFN, stream);
     linear_forward_cublas(cublas, b.tmp_b, b.ffn_buf, d.ffn2_w, ROWS, FFN, C);
-    residual_forward(version, b.tmp_a, b.resid1, b.tmp_b, ROWS * C, stream);
+    residual_forward(residual_version_for(version), b.tmp_a, b.resid1, b.tmp_b, ROWS * C, stream);
 }
 
 } // namespace

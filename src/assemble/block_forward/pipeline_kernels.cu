@@ -13,6 +13,7 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <cuda_runtime.h>
@@ -21,46 +22,86 @@
 namespace {
 
 constexpr int MAX_T_STRIDED = 256;
+constexpr int FUSED_MAX_VEC = 2; // 2 float4/lane * 32 lanes * 4 floats = up to C=256
 
-// Fused Residual Add + LayerNorm kernel (1 thread per row, matching the V1
-// LayerNorm granularity for a fair pipeline-level fusion comparison):
+__device__ __forceinline__ float fused_warp_reduce_sum(float val) {
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        val += __shfl_xor_sync(0xffffffffu, val, offset);
+    }
+    return val;
+}
+
+// Fused Residual Add + LayerNorm kernel (1 warp/row + 128-bit float4 + register cache):
 //   resid_out[row, c] = a[row, c] + b[row, c]
 //   ln_out[row, c]    = LayerNorm(resid_out[row, :]) * weight[c] + bias[c]
+// Reads a and b once, writes resid_out once, keeps r = a + b in registers for
+// mean/variance/normalize (zero re-reads), and writes ln_out once via float4.
 __global__ void fused_residual_layernorm_kernel(
     float *resid_out, float *ln_out,
     const float *a, const float *b,
-    const float *weight, const float *bias,
+    const float *__restrict__ weight, const float *__restrict__ bias,
     const int rows, const int channels, const float eps) {
-    const int row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row < rows) {
-        const int offset = row * channels;
-        const float *a_row = a + offset;
-        const float *b_row = b + offset;
-        float *r_row = resid_out + offset;
-        float *y_row = ln_out + offset;
+    const int warps_per_block = blockDim.x / 32;
+    const int warp_id = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int row = blockIdx.x * warps_per_block + warp_id;
+    if (row >= rows) return; // warp-uniform exit
 
-        // Pass 1: fused residual addition and mean accumulation.
-        // Persists r_row[c] to global memory because Residual 2 still needs resid1.
-        float mean = 0.0f;
-        for (int c = 0; c < channels; c++) {
-            const float r = a_row[c] + b_row[c];
-            r_row[c] = r;
-            mean += r;
+    const int n4 = channels / 4;
+    const std::size_t row_off4 = static_cast<std::size_t>(row) * n4;
+    const float4 *a4 = reinterpret_cast<const float4 *>(a) + row_off4;
+    const float4 *b4 = reinterpret_cast<const float4 *>(b) + row_off4;
+    float4 *r4 = reinterpret_cast<float4 *>(resid_out) + row_off4;
+    float4 *y4 = reinterpret_cast<float4 *>(ln_out) + row_off4;
+    const float4 *w4 = reinterpret_cast<const float4 *>(weight);
+    const float4 *bias4 = reinterpret_cast<const float4 *>(bias);
+    const float inv_C = 1.0f / static_cast<float>(channels);
+
+    // Pass 1: fused a + b -> resid_out (float4), cache in registers, accumulate sum.
+    float4 vals[FUSED_MAX_VEC];
+    float sum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < FUSED_MAX_VEC; k++) {
+        const int idx4 = lane + k * 32;
+        if (idx4 < n4) {
+            const float4 va = a4[idx4];
+            const float4 vb = b4[idx4];
+            const float4 vr = make_float4(va.x + vb.x, va.y + vb.y, va.z + vb.z, va.w + vb.w);
+            r4[idx4] = vr;
+            vals[k] = vr;
+            sum += vr.x + vr.y + vr.z + vr.w;
         }
-        mean /= static_cast<float>(channels);
+    }
+    const float mean = fused_warp_reduce_sum(sum) * inv_C;
 
-        // Pass 2: variance accumulation (r_row stays hot in L1/L2 cache).
-        float var = 0.0f;
-        for (int c = 0; c < channels; c++) {
-            const float d = r_row[c] - mean;
-            var += d * d;
+    // Pass 2: variance directly from registers (zero global/L2 loads).
+    float var_sum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < FUSED_MAX_VEC; k++) {
+        if (lane + k * 32 < n4) {
+            const float4 vr = vals[k];
+            const float dx = vr.x - mean;
+            const float dy = vr.y - mean;
+            const float dz = vr.z - mean;
+            const float dw = vr.w - mean;
+            var_sum += dx * dx + dy * dy + dz * dz + dw * dw;
         }
-        var /= static_cast<float>(channels);
+    }
+    const float rstd = rsqrtf(fused_warp_reduce_sum(var_sum) * inv_C + eps);
 
-        // Pass 3: normalize and apply affine weight/bias.
-        const float rstd = 1.0f / sqrtf(var + eps);
-        for (int c = 0; c < channels; c++) {
-            y_row[c] = (r_row[c] - mean) * rstd * weight[c] + bias[c];
+    // Pass 3: normalize from registers and write ln_out via float4.
+    #pragma unroll
+    for (int k = 0; k < FUSED_MAX_VEC; k++) {
+        const int idx4 = lane + k * 32;
+        if (idx4 < n4) {
+            const float4 vr = vals[k];
+            const float4 vw = w4[idx4];
+            const float4 vbias = bias4[idx4];
+            y4[idx4] = make_float4(
+                (vr.x - mean) * rstd * vw.x + vbias.x,
+                (vr.y - mean) * rstd * vw.y + vbias.y,
+                (vr.z - mean) * rstd * vw.z + vbias.z,
+                (vr.w - mean) * rstd * vw.w + vbias.w);
         }
     }
 }
@@ -132,8 +173,23 @@ void fused_residual_layernorm_forward(float *resid_out, float *ln_out,
                                       const float *weight, const float *bias,
                                       const int rows, const int channels, const float eps,
                                       const int block_size, cudaStream_t stream) {
-    const int grid = (rows + block_size - 1) / block_size;
-    fused_residual_layernorm_kernel<<<grid, block_size, 0, stream>>>(
+    const bool aligned16 =
+        (reinterpret_cast<std::uintptr_t>(resid_out) % 16 == 0) &&
+        (reinterpret_cast<std::uintptr_t>(ln_out) % 16 == 0) &&
+        (reinterpret_cast<std::uintptr_t>(a) % 16 == 0) &&
+        (reinterpret_cast<std::uintptr_t>(b) % 16 == 0) &&
+        (reinterpret_cast<std::uintptr_t>(weight) % 16 == 0) &&
+        (reinterpret_cast<std::uintptr_t>(bias) % 16 == 0);
+    if (channels % 4 != 0 || channels > FUSED_MAX_VEC * 32 * 4 || !aligned16) {
+        std::cerr << "fused_residual_layernorm_forward: requires aligned16 and C%4==0, C<="
+                  << (FUSED_MAX_VEC * 32 * 4) << " (got C=" << channels << ")" << std::endl;
+        std::exit(1);
+    }
+
+    const int block = (block_size >= 32 && block_size % 32 == 0) ? block_size : 128;
+    const int warps_per_block = block / 32;
+    const int grid = (rows + warps_per_block - 1) / warps_per_block;
+    fused_residual_layernorm_kernel<<<grid, block, 0, stream>>>(
         resid_out, ln_out, a, b, weight, bias, rows, channels, eps);
     CUDA_CHECK(cudaGetLastError());
 }

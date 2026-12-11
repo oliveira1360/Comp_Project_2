@@ -139,7 +139,7 @@ static void gpu_forward_v4(int version, AttentionKernel attention, const StreamC
     linear_forward_cublas(ctx.cublas_main, b.ffn_buf, b.tmp_a, d.ffn1_w, ROWS, C, FFN);
     gelu_forward(2, b.ffn_buf, b.ffn_buf, ROWS * FFN); // Per-op best kernel: float4 V2
     linear_forward_cublas(ctx.cublas_main, b.tmp_b, b.ffn_buf, d.ffn2_w, ROWS, FFN, C);
-    residual_forward(version, b.tmp_a, b.resid1, b.tmp_b, ROWS * C);
+    residual_forward(residual_version_for(version), b.tmp_a, b.resid1, b.tmp_b, ROWS * C);
 }
 
 } // namespace

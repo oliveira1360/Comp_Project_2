@@ -220,3 +220,40 @@ TEST(BlockForward, V6_CudaGraph_AttnV2) {
 TEST(BlockForward, V7_BatchStreams_AttnV2) {
     run_pipeline_test(run_gpu_v7_batch_streams, 1, AttentionKernel::Tiled, "block_forward V7 (batch_streams) + attn V2");
 }
+
+// ---------------------------------------------------------------------------
+// Same eight pipelines with our best kernels per op (kernel_version = 3:
+// LayerNorm V3 float4 + Fused Res1+LN2 float4 + GELU V2 + Residual V2 + Attn V2).
+// ---------------------------------------------------------------------------
+
+TEST(BlockForward, V0_Base_BestKernels) {
+    run_pipeline_test(run_gpu_v0_base, 3, AttentionKernel::Tiled, "block_forward V0 (base) + best kernels");
+}
+
+TEST(BlockForward, V1_AsyncCopy_BestKernels) {
+    run_pipeline_test(run_gpu_v1_async_copy, 3, AttentionKernel::Tiled, "block_forward V1 (async_copy) + best kernels");
+}
+
+TEST(BlockForward, V2_QkvStreams_BestKernels) {
+    run_pipeline_test(run_gpu_v2_qkv_streams, 3, AttentionKernel::Tiled, "block_forward V2 (qkv_streams) + best kernels");
+}
+
+TEST(BlockForward, V3_Fused_BestKernels) {
+    run_pipeline_test(run_gpu_v3_fused, 3, AttentionKernel::Tiled, "block_forward V3 (fused) + best kernels");
+}
+
+TEST(BlockForward, V4_MemReuse_BestKernels) {
+    run_pipeline_test(run_gpu_v4_mem_reuse, 3, AttentionKernel::Tiled, "block_forward V4 (mem_reuse) + best kernels");
+}
+
+TEST(BlockForward, V5_StridedQkv_BestKernels) {
+    run_pipeline_test(run_gpu_v5_strided_qkv, 3, AttentionKernel::Tiled, "block_forward V5 (strided_qkv) + best kernels");
+}
+
+TEST(BlockForward, V6_CudaGraph_BestKernels) {
+    run_pipeline_test(run_gpu_v6_cuda_graph, 3, AttentionKernel::Tiled, "block_forward V6 (cuda_graph) + best kernels");
+}
+
+TEST(BlockForward, V7_BatchStreams_BestKernels) {
+    run_pipeline_test(run_gpu_v7_batch_streams, 3, AttentionKernel::Tiled, "block_forward V7 (batch_streams) + best kernels");
+}

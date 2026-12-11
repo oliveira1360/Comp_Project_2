@@ -135,9 +135,9 @@ static void gpu_forward_v3(int version, AttentionKernel attention, const StreamC
 
     // 7. FFN with in-place GELU (reuses b.ffn1_out, avoiding b.gelu_out allocation).
     linear_forward_cublas(ctx.cublas_main, b.ffn1_out, b.ln2_out, d.ffn1_w, ROWS, C, FFN);
-    gelu_forward(version, b.ffn1_out, b.ffn1_out, ROWS * FFN);
+    gelu_forward(gelu_version_for(version), b.ffn1_out, b.ffn1_out, ROWS * FFN);
     linear_forward_cublas(ctx.cublas_main, b.ffn2_out, b.ffn1_out, d.ffn2_w, ROWS, FFN, C);
-    residual_forward(version, b.resid2, b.resid1, b.ffn2_out, ROWS * C);
+    residual_forward(residual_version_for(version), b.resid2, b.resid1, b.ffn2_out, ROWS * C);
 }
 
 } // namespace

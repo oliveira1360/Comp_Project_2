@@ -117,6 +117,11 @@ void layernorm_forward(int version, float *d_out, const float *d_inp,
                        const float *d_weight, const float *d_bias,
                        int rows, int C, float eps, cudaStream_t stream);
 
+// Cap pipeline kernel_version to ops that only implement V1/V2 (so -k 3 selects
+// LayerNorm V3 while GELU and Residual use their V2 float4 kernels).
+static inline int gelu_version_for(int version) { return (version >= 2) ? 2 : 1; }
+static inline int residual_version_for(int version) { return (version >= 2) ? 2 : 1; }
+
 // Shared pipeline-specific kernels (defined once in pipeline_kernels.cu).
 void fused_residual_layernorm_forward(float *resid_out, float *ln_out,
                                       const float *a, const float *b,
