@@ -98,29 +98,29 @@ static void gpu_forward_v1(int version, AttentionKernel attention, cublasHandle_
     linear_forward_cublas(cublas, b.qkv, b.ln1_out, d.qkv_w, ROWS, C, 3 * C);
 
     // 2. FORK: signal on GPU when b.qkv is ready to be read by sQ, sK, sV.
-    CUDA_CHECK(cudaEventRecord(ctx.ev_qkv, 0));
+    CUDA_CHECK(cudaEventRecord(ctx.ev_qkv, STREAM_ZERO));
 
     // 3. Launch the three strided D2D copies concurrently on three streams.
     //    Each stream waits for ev_qkv on GPU, copies its slice, and records its completion event.
-    CUDA_CHECK(cudaStreamWaitEvent(ctx.sQ, ctx.ev_qkv, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(ctx.sQ, ctx.ev_qkv, DEFAULT_CUDA_FLAGS));
     CUDA_CHECK(cudaMemcpy2DAsync(b.q, C * sizeof(float), b.qkv + 0 * C, 3 * C * sizeof(float),
                                  C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice, ctx.sQ));
     CUDA_CHECK(cudaEventRecord(ctx.ev_q, ctx.sQ));
 
-    CUDA_CHECK(cudaStreamWaitEvent(ctx.sK, ctx.ev_qkv, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(ctx.sK, ctx.ev_qkv, DEFAULT_CUDA_FLAGS));
     CUDA_CHECK(cudaMemcpy2DAsync(b.k, C * sizeof(float), b.qkv + 1 * C, 3 * C * sizeof(float),
                                  C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice, ctx.sK));
     CUDA_CHECK(cudaEventRecord(ctx.ev_k, ctx.sK));
 
-    CUDA_CHECK(cudaStreamWaitEvent(ctx.sV, ctx.ev_qkv, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(ctx.sV, ctx.ev_qkv, DEFAULT_CUDA_FLAGS));
     CUDA_CHECK(cudaMemcpy2DAsync(b.v, C * sizeof(float), b.qkv + 2 * C, 3 * C * sizeof(float),
                                  C * sizeof(float), ROWS, cudaMemcpyDeviceToDevice, ctx.sV));
     CUDA_CHECK(cudaEventRecord(ctx.ev_v, ctx.sV));
 
     // 4. JOIN: Stream 0 waits on GPU for all three slices before running attention.
-    CUDA_CHECK(cudaStreamWaitEvent(0, ctx.ev_q, 0));
-    CUDA_CHECK(cudaStreamWaitEvent(0, ctx.ev_k, 0));
-    CUDA_CHECK(cudaStreamWaitEvent(0, ctx.ev_v, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(STREAM_ZERO, ctx.ev_q, DEFAULT_CUDA_FLAGS));
+    CUDA_CHECK(cudaStreamWaitEvent(STREAM_ZERO, ctx.ev_k, DEFAULT_CUDA_FLAGS));
+    CUDA_CHECK(cudaStreamWaitEvent(STREAM_ZERO, ctx.ev_v, DEFAULT_CUDA_FLAGS));
 
     // 5. Attention, output projection, residual add, and FFN path on Stream 0.
     attention_forward(static_cast<int>(attention), b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
@@ -154,9 +154,9 @@ void run_gpu_v1_async_copy(int version, AttentionKernel attention, const Params 
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
-    CUDA_CHECK(cudaEventRecord(start, 0));
+    CUDA_CHECK(cudaEventRecord(start, STREAM_ZERO));
     for (int i = 0; i < GPU_REPS; i++) gpu_forward_v1(version, attention, cublas, ctx, d, b);
-    CUDA_CHECK(cudaEventRecord(stop, 0));
+    CUDA_CHECK(cudaEventRecord(stop, STREAM_ZERO));
     CUDA_CHECK(cudaEventSynchronize(stop));
 
     float ms = 0.0f;

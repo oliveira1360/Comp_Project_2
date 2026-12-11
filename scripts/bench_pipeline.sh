@@ -3,13 +3,16 @@
 # for block_forward pipeline versions (V0..V7).
 #
 # Usage:
-#   ./scripts/bench_pipeline.sh [--kernel-version N] [--runs R] [--skip-nvprof] [--skip-metrics] [--nvvp] [--only-check]
+#   ./scripts/bench_pipeline.sh [--kernel-version N] [--attention-version 1|2|all] [--runs R]
+#                               [--skip-nvprof] [--skip-metrics] [--nvvp] [--only-check]
 #
 # Examples:
-#   ./scripts/bench_pipeline.sh                           # kernel v1, 3 runs, summary + trace + metrics
-#   ./scripts/bench_pipeline.sh --runs 5 --skip-nvprof    # faster timing-only sweep
+#   ./scripts/bench_pipeline.sh                           # kernel v1, attn v1, 3 runs, nvprof
+#   ./scripts/bench_pipeline.sh -a all --skip-metrics     # kernel v1, attn v1 + v2, fast nvprof
+#   ./scripts/bench_pipeline.sh -a 2 --skip-metrics       # kernel v1, attn v2 (tiled), fast nvprof
+#   ./scripts/bench_pipeline.sh -a 2 --runs 5 --skip-nvprof
 #   ./scripts/bench_pipeline.sh --nvvp                    # also export .nvvp timeline files
-#   ./scripts/bench_pipeline.sh --only-check              # build with -DCHECK and validate only
+#   ./scripts/bench_pipeline.sh -a all --only-check       # build with -DCHECK and validate all
 
 # Exit immediately on command failure (-e), undefined variable (-u), or pipe error.
 set -euo pipefail
@@ -23,6 +26,7 @@ cd "${ROOT_DIR}"
 
 # Default CLI configuration and list of pipeline versions to evaluate.
 KERNEL_VER=1
+ATTN_VER=1
 RUNS=3
 RUN_NVPROF=1
 RUN_METRICS=1
@@ -45,14 +49,15 @@ NVPROF_METRICS="achieved_occupancy,gld_efficiency,gst_efficiency,dram_utilizatio
 # Parse optional command-line flags.
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --kernel-version|-k) KERNEL_VER="$2"; shift 2 ;;
-        --runs|-r)           RUNS="$2"; shift 2 ;;
-        --skip-nvprof)       RUN_NVPROF=0; shift ;;
-        --skip-metrics)      RUN_METRICS=0; shift ;;
-        --nvvp)              RUN_NVVP=1; shift ;;
-        --only-check)        ONLY_CHECK=1; shift ;;
+        --kernel-version|-k)    KERNEL_VER="$2"; shift 2 ;;
+        --attention-version|-a) ATTN_VER="$2"; shift 2 ;;
+        --runs|-r)              RUNS="$2"; shift 2 ;;
+        --skip-nvprof)          RUN_NVPROF=0; shift ;;
+        --skip-metrics)         RUN_METRICS=0; shift ;;
+        --nvvp)                 RUN_NVVP=1; shift ;;
+        --only-check)           ONLY_CHECK=1; shift ;;
         --help|-h)
-            sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -61,6 +66,16 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+case "${ATTN_VER}" in
+    1)   ATTN_VERSIONS=(1) ;;
+    2)   ATTN_VERSIONS=(2) ;;
+    all) ATTN_VERSIONS=(1 2) ;;
+    *)
+        echo "Error: --attention-version must be 1, 2, or all, got '${ATTN_VER}'." >&2
+        exit 1
+        ;;
+esac
 
 # Helper: extract the floating-point millisecond value right before "ms/forward pass".
 # Works identically for both "CPU: X ms/forward pass" and "GPU (...): X ms/forward pass".
@@ -88,13 +103,17 @@ cmake -S . -B build-check -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-check --target block_forward --parallel
 
 # Run each GPU pipeline version once; non-zero exit code from check_tensor() stops the script.
-echo "=== Running correctness checks (kernel v${KERNEL_VER}) ==="
-for idx in "${!PIPELINES[@]}"; do
-    pv="${PIPELINES[$idx]}"
-    name="${PIPELINE_NAMES[$idx]}"
-    out="$(./bin/block_forward "${KERNEL_VER}" gpu "${pv}")"
-    diff_val="$(printf '%s\n' "${out}" | extract_max_diff)"
-    echo "  [PASS] pipeline ${pv} (${name}) — max abs diff = ${diff_val:-n/a}"
+for av in "${ATTN_VERSIONS[@]}"; do
+    echo "=== Running correctness checks (kernel v${KERNEL_VER}, attn v${av}) ==="
+    for idx in "${!PIPELINES[@]}"; do
+        pv="${PIPELINES[$idx]}"
+        name="${PIPELINE_NAMES[$idx]}"
+        short_name="${name#v*-}"
+        out="$(./bin/block_forward "${KERNEL_VER}" gpu "${pv}" "${av}")"
+        diff_val="$(printf '%s\n' "${out}" | extract_max_diff)"
+        printf "  [PASS] attn v%s | V%s %-14s — max abs diff = %s\n" \
+               "${av}" "${pv}" "${short_name}" "${diff_val:-n/a}"
+    done
 done
 
 # Early exit when the user only wants correctness verification.
@@ -114,57 +133,90 @@ cmake --build build-release --target block_forward --parallel
 
 # Create a timestamped output folder and initialize the CSV summary file.
 TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
-OUT_DIR="${ROOT_DIR}/results/k${KERNEL_VER}_${TIMESTAMP}"
+OUT_DIR="${ROOT_DIR}/results/k${KERNEL_VER}_a${ATTN_VER}_${TIMESTAMP}"
 mkdir -p "${OUT_DIR}"
 CSV_FILE="${OUT_DIR}/summary.csv"
-echo "pipeline,name,kernel_version,runs,avg_ms,min_ms,speedup_vs_cpu,speedup_vs_v0,max_abs_diff,status" > "${CSV_FILE}"
+echo "pipeline,name,kernel_version,attention_version,runs,avg_ms,min_ms,speedup_vs_cpu,speedup_vs_v0,max_abs_diff,status" > "${CSV_FILE}"
 
-# Measure single-pass CPU reference time (baseline for global speedup).
+# Measure single-pass CPU reference time once (baseline for global speedup).
 echo "=== Measuring CPU baseline ==="
 cpu_out="$(./bin/block_forward "${KERNEL_VER}" cpu)"
 cpu_ms="$(printf '%s\n' "${cpu_out}" | extract_ms)"
 echo "  CPU: ${cpu_ms} ms/forward pass"
-echo "cpu,cpu_ref,${KERNEL_VER},1,${cpu_ms},${cpu_ms},1.00,-,0,PASS" >> "${CSV_FILE}"
+echo "cpu,cpu_ref,${KERNEL_VER},${ATTN_VER},1,${cpu_ms},${cpu_ms},1.00,-,0,PASS" >> "${CSV_FILE}"
 
-# Print Markdown summary header and benchmark each GPU pipeline version RUNS times.
-echo ""
-echo "=== Measuring GPU pipelines (kernel v${KERNEL_VER}, ${RUNS} runs each) ==="
-printf "\n| Pipeline | Avg (ms) | Min (ms) | Speedup vs CPU | Speedup vs V0 | Max Diff | Status |\n"
-printf "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |\n"
-printf "| CPU Baseline | %s | %s | 1.00x | - | - | PASS |\n" "${cpu_ms}" "${cpu_ms}"
+# Fixed-width ASCII table separator for clean, aligned terminal readability.
+TABLE_SEP="+----------------------+------------+------------+----------------+---------------+--------------+--------+"
 
-v0_avg=""
-for idx in "${!PIPELINES[@]}"; do
-    pv="${PIPELINES[$idx]}"
-    name="${PIPELINE_NAMES[$idx]}"
-    sum_ms="0"
-    min_ms=""
-    last_diff="n/a"
+# Benchmark each selected attention version across all 8 GPU pipelines (RUNS times each).
+for av in "${ATTN_VERSIONS[@]}"; do
+    attn_label="naive"
+    if [[ "${av}" -eq 2 ]]; then
+        attn_label="tiled"
+    fi
 
-    # Repeat each pipeline version RUNS times to measure average and best-case latency.
-    for ((r = 1; r <= RUNS; r++)); do
-        out="$(./bin/block_forward "${KERNEL_VER}" gpu "${pv}")"
-        ms="$(printf '%s\n' "${out}" | extract_ms)"
-        last_diff="$(printf '%s\n' "${out}" | extract_max_diff)"
-        sum_ms="$(awk -v a="${sum_ms}" -v b="${ms}" 'BEGIN { printf "%.6f", a + b }')"
-        if [[ -z "${min_ms}" ]] || awk -v m="${ms}" -v cur="${min_ms}" 'BEGIN { exit !(m < cur) }'; then
-            min_ms="${ms}"
+    echo ""
+    echo "=== Measuring GPU pipelines (kernel v${KERNEL_VER}, attn v${av} [${attn_label}], ${RUNS} runs each) ==="
+    printf "\n%s\n" "${TABLE_SEP}"
+    printf "| %-20s | %10s | %10s | %14s | %13s | %12s | %-6s |\n" \
+           "Pipeline" "Avg (ms)" "Min (ms)" "Speedup vs CPU" "Speedup vs V0" "Max Diff" "Status"
+    printf "%s\n" "${TABLE_SEP}"
+    printf "| %-20s | %10s | %10s | %14s | %13s | %12s |  %-5s |\n" \
+           "CPU Baseline" "${cpu_ms}" "${cpu_ms}" "1.00x" "-" "-" "PASS"
+    printf "%s\n" "${TABLE_SEP}"
+
+    v0_avg=""
+    best_avg=""
+    best_label=""
+    best_sp_cpu=""
+    best_sp_v0=""
+
+    for idx in "${!PIPELINES[@]}"; do
+        pv="${PIPELINES[$idx]}"
+        name="${PIPELINE_NAMES[$idx]}"
+        short_name="${name#v*-}"
+        label="V${pv}  ${short_name}"
+        sum_ms="0"
+        min_ms=""
+        last_diff="n/a"
+
+        # Repeat each pipeline version RUNS times to measure average and best-case latency.
+        for ((r = 1; r <= RUNS; r++)); do
+            out="$(./bin/block_forward "${KERNEL_VER}" gpu "${pv}" "${av}")"
+            ms="$(printf '%s\n' "${out}" | extract_ms)"
+            last_diff="$(printf '%s\n' "${out}" | extract_max_diff)"
+            sum_ms="$(awk -v a="${sum_ms}" -v b="${ms}" 'BEGIN { printf "%.6f", a + b }')"
+            if [[ -z "${min_ms}" ]] || awk -v m="${ms}" -v cur="${min_ms}" 'BEGIN { exit !(m < cur) }'; then
+                min_ms="${ms}"
+            fi
+        done
+
+        # Compute average, minimum, speedup vs CPU baseline, and speedup vs GPU V0 baseline.
+        avg_ms="$(awk -v s="${sum_ms}" -v n="${RUNS}" 'BEGIN { printf "%.4f", s / n }')"
+        min_fmt="$(awk -v m="${min_ms}" 'BEGIN { printf "%.4f", m }')"
+        if [[ "${pv}" -eq 0 ]]; then
+            v0_avg="${avg_ms}"
         fi
+        sp_cpu="$(awk -v c="${cpu_ms}" -v g="${avg_ms}" 'BEGIN { printf "%.2f", c / g }')"
+        sp_v0="$(awk -v v0="${v0_avg}" -v g="${avg_ms}" 'BEGIN { printf "%.2f", v0 / g }')"
+
+        # Track fastest pipeline for this attention version.
+        if [[ -z "${best_avg}" ]] || awk -v a="${avg_ms}" -v b="${best_avg}" 'BEGIN { exit !(a < b) }'; then
+            best_avg="${avg_ms}"
+            best_label="${label}"
+            best_sp_cpu="${sp_cpu}"
+            best_sp_v0="${sp_v0}"
+        fi
+
+        # Emit aligned row to terminal table and append to CSV for report plots/tables.
+        printf "| %-20s | %10s | %10s | %14s | %13s | %12s |  %-5s |\n" \
+               "${label}" "${avg_ms}" "${min_fmt}" "${sp_cpu}x" "${sp_v0}x" "${last_diff:-n/a}" "PASS"
+        echo "v${pv},${name},${KERNEL_VER},${av},${RUNS},${avg_ms},${min_fmt},${sp_cpu},${sp_v0},${last_diff:-n/a},PASS" >> "${CSV_FILE}"
     done
 
-    # Compute average, minimum, speedup vs CPU baseline, and speedup vs GPU V0 baseline.
-    avg_ms="$(awk -v s="${sum_ms}" -v n="${RUNS}" 'BEGIN { printf "%.4f", s / n }')"
-    min_fmt="$(awk -v m="${min_ms}" 'BEGIN { printf "%.4f", m }')"
-    if [[ "${pv}" -eq 0 ]]; then
-        v0_avg="${avg_ms}"
-    fi
-    sp_cpu="$(awk -v c="${cpu_ms}" -v g="${avg_ms}" 'BEGIN { printf "%.2f", c / g }')"
-    sp_v0="$(awk -v v0="${v0_avg}" -v g="${avg_ms}" 'BEGIN { printf "%.2f", v0 / g }')"
-
-    # Emit row to terminal table and append to CSV for report plots/tables.
-    printf "| V%s (%s) | %s | %s | %sx | %sx | %s | PASS |\n" \
-           "${pv}" "${name}" "${avg_ms}" "${min_fmt}" "${sp_cpu}" "${sp_v0}" "${last_diff:-n/a}"
-    echo "v${pv},${name},${KERNEL_VER},${RUNS},${avg_ms},${min_fmt},${sp_cpu},${sp_v0},${last_diff:-n/a},PASS" >> "${CSV_FILE}"
+    printf "%s\n" "${TABLE_SEP}"
+    printf "Fastest (attn v%s): %s — %s ms (%sx vs CPU, %sx vs V0)\n" \
+           "${av}" "${best_label}" "${best_avg}" "${best_sp_cpu}" "${best_sp_v0}"
 done
 
 # ----------------------------------------------------------------------
@@ -174,28 +226,35 @@ done
 if [[ "${RUN_NVPROF}" -eq 1 ]]; then
     echo ""
     if command -v nvprof >/dev/null 2>&1; then
-        echo "=== [3/3] Collecting nvprof summaries, GPU traces, and hardware metrics ==="
-        for idx in "${!PIPELINES[@]}"; do
-            pv="${PIPELINES[$idx]}"
-            name="${PIPELINE_NAMES[$idx]}"
-            # Kernel/memcpy time breakdown summary (% time, avg/min/max per operation).
-            nvprof --log-file "${OUT_DIR}/nvprof_v${pv}_${name}.txt" \
-                   ./bin/block_forward "${KERNEL_VER}" gpu "${pv}" >/dev/null
-            # Detailed timeline trace (Start, Duration, Stream ID) to verify stream overlap.
-            nvprof --print-gpu-trace --log-file "${OUT_DIR}/nvprof_trace_v${pv}_${name}.txt" \
-                   ./bin/block_forward "${KERNEL_VER}" gpu "${pv}" >/dev/null
-            # Hardware efficiency metrics (occupancy, coalescing, DRAM utilization/throughput).
-            if [[ "${RUN_METRICS}" -eq 1 ]]; then
-                nvprof --metrics "${NVPROF_METRICS}" \
-                       --log-file "${OUT_DIR}/nvprof_metrics_v${pv}_${name}.txt" \
-                       ./bin/block_forward "${KERNEL_VER}" gpu "${pv}" >/dev/null
-            fi
-            # Optional binary timeline file for graphical inspection in NVIDIA Visual Profiler (nvvp).
-            if [[ "${RUN_NVVP}" -eq 1 ]]; then
-                nvprof -o "${OUT_DIR}/timeline_v${pv}_${name}.nvvp" \
-                       ./bin/block_forward "${KERNEL_VER}" gpu "${pv}" >/dev/null
-            fi
-            echo "  Saved nvprof logs for V${pv} (${name})"
+        if [[ "${RUN_METRICS}" -eq 1 ]]; then
+            echo "=== [3/3] Collecting nvprof summaries, GPU traces, and hardware metrics ==="
+        else
+            echo "=== [3/3] Collecting nvprof summaries and GPU traces (--skip-metrics) ==="
+        fi
+        for av in "${ATTN_VERSIONS[@]}"; do
+            for idx in "${!PIPELINES[@]}"; do
+                pv="${PIPELINES[$idx]}"
+                name="${PIPELINE_NAMES[$idx]}"
+                tag="a${av}_v${pv}_${name}"
+                # Kernel/memcpy time breakdown summary (% time, avg/min/max per operation).
+                nvprof --log-file "${OUT_DIR}/nvprof_${tag}.txt" \
+                       ./bin/block_forward "${KERNEL_VER}" gpu "${pv}" "${av}" >/dev/null
+                # Detailed timeline trace (Start, Duration, Stream ID) to verify stream overlap.
+                nvprof --print-gpu-trace --log-file "${OUT_DIR}/nvprof_trace_${tag}.txt" \
+                       ./bin/block_forward "${KERNEL_VER}" gpu "${pv}" "${av}" >/dev/null
+                # Hardware efficiency metrics (occupancy, coalescing, DRAM utilization/throughput).
+                if [[ "${RUN_METRICS}" -eq 1 ]]; then
+                    nvprof --metrics "${NVPROF_METRICS}" \
+                           --log-file "${OUT_DIR}/nvprof_metrics_${tag}.txt" \
+                           ./bin/block_forward "${KERNEL_VER}" gpu "${pv}" "${av}" >/dev/null
+                fi
+                # Optional binary timeline file for graphical inspection in NVIDIA Visual Profiler (nvvp).
+                if [[ "${RUN_NVVP}" -eq 1 ]]; then
+                    nvprof -o "${OUT_DIR}/timeline_${tag}.nvvp" \
+                           ./bin/block_forward "${KERNEL_VER}" gpu "${pv}" "${av}" >/dev/null
+                fi
+                echo "  Saved nvprof logs for attn v${av} | V${pv} (${name})"
+            done
         done
     else
         echo "=== [3/3] nvprof not found in PATH — skipping profiling ==="

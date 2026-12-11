@@ -22,6 +22,7 @@ endforeach()
 # End-to-end Google Test target for GPU pipeline versions (V0..V7).
 add_executable(block_forward_test
         block_forward_test.cu
+        ${CMAKE_SOURCE_DIR}/src/assemble/block_forward/pipeline_kernels.cu
         ${CMAKE_SOURCE_DIR}/src/assemble/block_forward/pipeline_v0_base.cu
         ${CMAKE_SOURCE_DIR}/src/assemble/block_forward/pipeline_v1_async_copy.cu
         ${CMAKE_SOURCE_DIR}/src/assemble/block_forward/pipeline_v2_qkv_streams.cu

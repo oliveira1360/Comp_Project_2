@@ -97,9 +97,9 @@ void run_gpu_v0_base(int version, AttentionKernel attention, const Params &h, fl
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
-    CUDA_CHECK(cudaEventRecord(start, 0));
+    CUDA_CHECK(cudaEventRecord(start, STREAM_ZERO));
     for (int i = 0; i < GPU_REPS; i++) gpu_forward_v0(version, attention, cublas, d, b);
-    CUDA_CHECK(cudaEventRecord(stop, 0));
+    CUDA_CHECK(cudaEventRecord(stop, STREAM_ZERO));
     CUDA_CHECK(cudaEventSynchronize(stop));
 
     float ms = 0.0f;

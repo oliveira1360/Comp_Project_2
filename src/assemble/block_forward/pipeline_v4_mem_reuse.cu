@@ -42,47 +42,6 @@ struct StreamCtxV4 {
     cudaEvent_t ev_ln1, ev_q, ev_k, ev_v;
 };
 
-// Fused Residual 1 + LayerNorm 2 kernel:
-//   resid_out[row, c] = a[row, c] + b[row, c]
-//   ln_out[row, c]    = LayerNorm(resid_out[row, :]) * weight[c] + bias[c]
-__global__ static void fused_residual_layernorm_kernel_v4(
-    float *resid_out, float *ln_out,
-    const float *a, const float *b,
-    const float *weight, const float *bias,
-    int rows, int channels, float eps) {
-    const int row = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row < rows) {
-        const int offset = row * channels;
-        const float *a_row = a + offset;
-        const float *b_row = b + offset;
-        float *r_row = resid_out + offset;
-        float *y_row = ln_out + offset;
-
-        // Pass 1: fused residual addition and mean accumulation.
-        float mean = 0.0f;
-        for (int c = 0; c < channels; c++) {
-            const float r = a_row[c] + b_row[c];
-            r_row[c] = r;
-            mean += r;
-        }
-        mean /= static_cast<float>(channels);
-
-        // Pass 2: variance accumulation (r_row remains warm in L1/L2 cache).
-        float var = 0.0f;
-        for (int c = 0; c < channels; c++) {
-            const float d = r_row[c] - mean;
-            var += d * d;
-        }
-        var /= static_cast<float>(channels);
-
-        // Pass 3: normalize and apply affine weight/bias.
-        const float rstd = 1.0f / sqrtf(var + eps);
-        for (int c = 0; c < channels; c++) {
-            y_row[c] = (r_row[c] - mean) * rstd * weight[c] + bias[c];
-        }
-    }
-}
-
 static GpuBuffersV4 make_gpu_buffers_v4() {
     GpuBuffersV4 b{
         device_alloc(ROWS * C),    // tmp_a
@@ -144,25 +103,25 @@ static void gpu_forward_v4(int version, AttentionKernel attention, const StreamC
     layernorm_forward(version, b.tmp_a, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
 
     // 2. FORK: signal on GPU when b.tmp_a (ln1_out) is ready.
-    CUDA_CHECK(cudaEventRecord(ctx.ev_ln1, 0));
+    CUDA_CHECK(cudaEventRecord(ctx.ev_ln1, STREAM_ZERO));
 
     // 3. Concurrent Q, K, V projections reading b.tmp_a -> b.q, b.k, b.v.
-    CUDA_CHECK(cudaStreamWaitEvent(ctx.sQ, ctx.ev_ln1, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(ctx.sQ, ctx.ev_ln1, DEFAULT_CUDA_FLAGS));
     linear_forward_cublas(ctx.cublas_q, b.q, b.tmp_a, d.qkv_w + 0 * C * C, ROWS, C, C);
     CUDA_CHECK(cudaEventRecord(ctx.ev_q, ctx.sQ));
 
-    CUDA_CHECK(cudaStreamWaitEvent(ctx.sK, ctx.ev_ln1, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(ctx.sK, ctx.ev_ln1, DEFAULT_CUDA_FLAGS));
     linear_forward_cublas(ctx.cublas_k, b.k, b.tmp_a, d.qkv_w + 1 * C * C, ROWS, C, C);
     CUDA_CHECK(cudaEventRecord(ctx.ev_k, ctx.sK));
 
-    CUDA_CHECK(cudaStreamWaitEvent(ctx.sV, ctx.ev_ln1, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(ctx.sV, ctx.ev_ln1, DEFAULT_CUDA_FLAGS));
     linear_forward_cublas(ctx.cublas_v, b.v, b.tmp_a, d.qkv_w + 2 * C * C, ROWS, C, C);
     CUDA_CHECK(cudaEventRecord(ctx.ev_v, ctx.sV));
 
     // 4. JOIN: Stream 0 waits for Q, K, V (after this point, b.tmp_a is free to reuse).
-    CUDA_CHECK(cudaStreamWaitEvent(0, ctx.ev_q, 0));
-    CUDA_CHECK(cudaStreamWaitEvent(0, ctx.ev_k, 0));
-    CUDA_CHECK(cudaStreamWaitEvent(0, ctx.ev_v, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(STREAM_ZERO, ctx.ev_q, DEFAULT_CUDA_FLAGS));
+    CUDA_CHECK(cudaStreamWaitEvent(STREAM_ZERO, ctx.ev_k, DEFAULT_CUDA_FLAGS));
+    CUDA_CHECK(cudaStreamWaitEvent(STREAM_ZERO, ctx.ev_v, DEFAULT_CUDA_FLAGS));
 
     // 5. Attention (writes b.tmp_a) -> Output projection (b.tmp_a -> b.tmp_b).
     attention_forward(static_cast<int>(attention), b.tmp_a, b.q, b.k, b.v, B, T, NH, HS);
@@ -170,11 +129,10 @@ static void gpu_forward_v4(int version, AttentionKernel attention, const StreamC
 
     // 6. Fused Residual 1 + LayerNorm 2: (d.x + b.tmp_b) -> b.resid1 and b.tmp_a (ln2_out).
     //    Uses block = 64 -> 16 blocks for ROWS = 1024 to improve SM distribution.
-    constexpr int block = 64;
-    const int grid = (ROWS + block - 1) / block;
-    fused_residual_layernorm_kernel_v4<<<grid, block>>>(
-        b.resid1, b.tmp_a, d.x, b.tmp_b, d.ln2_w, d.ln2_b, ROWS, C, EPS);
-    CUDA_CHECK(cudaGetLastError());
+    constexpr int fused_block = 64;
+    fused_residual_layernorm_forward(
+        b.resid1, b.tmp_a, d.x, b.tmp_b, d.ln2_w, d.ln2_b,
+        ROWS, C, EPS, fused_block, STREAM_ZERO);
 
     // 7. FFN path: FFN1 (b.tmp_a -> b.ffn_buf) -> in-place GELU V2 (float4)
     //              -> FFN2 (b.ffn_buf -> b.tmp_b) -> Residual 2 (b.resid1 + b.tmp_b -> b.tmp_a).
@@ -200,9 +158,9 @@ void run_gpu_v4_mem_reuse(int version, AttentionKernel attention, const Params &
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
-    CUDA_CHECK(cudaEventRecord(start, 0));
+    CUDA_CHECK(cudaEventRecord(start, STREAM_ZERO));
     for (int i = 0; i < GPU_REPS; i++) gpu_forward_v4(version, attention, ctx, d, b);
-    CUDA_CHECK(cudaEventRecord(stop, 0));
+    CUDA_CHECK(cudaEventRecord(stop, STREAM_ZERO));
     CUDA_CHECK(cudaEventSynchronize(stop));
 
     float ms = 0.0f;

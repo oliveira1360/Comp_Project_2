@@ -110,25 +110,25 @@ static void gpu_forward_v2(int version, AttentionKernel attention, const StreamC
     layernorm_forward(version, b.ln1_out, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
 
     // 2. FORK: signal on GPU when b.ln1_out is ready for Q, K, and V projections.
-    CUDA_CHECK(cudaEventRecord(ctx.ev_ln1, 0));
+    CUDA_CHECK(cudaEventRecord(ctx.ev_ln1, STREAM_ZERO));
 
     // 3. Launch Q, K, V projections concurrently directly into b.q, b.k, b.v.
-    CUDA_CHECK(cudaStreamWaitEvent(ctx.sQ, ctx.ev_ln1, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(ctx.sQ, ctx.ev_ln1, DEFAULT_CUDA_FLAGS));
     linear_forward_cublas(ctx.cublas_q, b.q, b.ln1_out, d.qkv_w + 0 * C * C, ROWS, C, C);
     CUDA_CHECK(cudaEventRecord(ctx.ev_q, ctx.sQ));
 
-    CUDA_CHECK(cudaStreamWaitEvent(ctx.sK, ctx.ev_ln1, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(ctx.sK, ctx.ev_ln1, DEFAULT_CUDA_FLAGS));
     linear_forward_cublas(ctx.cublas_k, b.k, b.ln1_out, d.qkv_w + 1 * C * C, ROWS, C, C);
     CUDA_CHECK(cudaEventRecord(ctx.ev_k, ctx.sK));
 
-    CUDA_CHECK(cudaStreamWaitEvent(ctx.sV, ctx.ev_ln1, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(ctx.sV, ctx.ev_ln1, DEFAULT_CUDA_FLAGS));
     linear_forward_cublas(ctx.cublas_v, b.v, b.ln1_out, d.qkv_w + 2 * C * C, ROWS, C, C);
     CUDA_CHECK(cudaEventRecord(ctx.ev_v, ctx.sV));
 
     // 4. JOIN: Stream 0 waits on GPU for Q, K, and V before running attention.
-    CUDA_CHECK(cudaStreamWaitEvent(0, ctx.ev_q, 0));
-    CUDA_CHECK(cudaStreamWaitEvent(0, ctx.ev_k, 0));
-    CUDA_CHECK(cudaStreamWaitEvent(0, ctx.ev_v, 0));
+    CUDA_CHECK(cudaStreamWaitEvent(STREAM_ZERO, ctx.ev_q, DEFAULT_CUDA_FLAGS));
+    CUDA_CHECK(cudaStreamWaitEvent(STREAM_ZERO, ctx.ev_k, DEFAULT_CUDA_FLAGS));
+    CUDA_CHECK(cudaStreamWaitEvent(STREAM_ZERO, ctx.ev_v, DEFAULT_CUDA_FLAGS));
 
     // 5. Attention, output projection, residual add, and FFN path on Stream 0.
     attention_forward(static_cast<int>(attention), b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
@@ -158,9 +158,9 @@ void run_gpu_v2_qkv_streams(int version, AttentionKernel attention, const Params
     cudaEvent_t start, stop;
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
-    CUDA_CHECK(cudaEventRecord(start, 0));
+    CUDA_CHECK(cudaEventRecord(start, STREAM_ZERO));
     for (int i = 0; i < GPU_REPS; i++) gpu_forward_v2(version, attention, ctx, d, b);
-    CUDA_CHECK(cudaEventRecord(stop, 0));
+    CUDA_CHECK(cudaEventRecord(stop, STREAM_ZERO));
     CUDA_CHECK(cudaEventSynchronize(stop));
 
     float ms = 0.0f;
