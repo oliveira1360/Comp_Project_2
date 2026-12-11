@@ -9,11 +9,25 @@
 #include "project.h"
 #include "softmax/softmax_v1_base.cuh"
 #include "softmax/softmax_v2.cuh"
+#include "softmax/softmax_v3.cuh"
+#include "softmax/softmax_v4.cuh"
 
 void softmax_forward(const int version, float* d_out, const float* d_inp, const int rows, const int C) {
     switch (version) {
         case 1: {
             softmax_forward_v1(d_out, d_inp, rows, C);
+            break;
+        }
+        case 2: {
+            softmax_forward_v2(d_out, d_inp, rows, C);
+            break;
+        }
+        case 3: {
+            softmax_forward_v3(d_out, d_inp, rows, C);
+            break;
+        }
+        case 4: {
+            softmax_forward_v4(d_out, d_inp, rows, C);
             break;
         }
         default:
