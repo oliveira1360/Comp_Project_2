@@ -482,14 +482,19 @@ are the next target.
 \bibliography{refs}
 
 \section*{Individual contributions}
-The work was split equally between the two members (50\,\% / 50\,\%).
-\begin{itemize}
-  \item \textbf{Diogo Oliveira}: GELU and attention kernels (base and optimized versions, block-size selection),
-        their tests, the Windows benchmark script \texttt{run\_all.ps1} and the main report draft.
-  \item \textbf{André Nunes}: LayerNorm, softmax and residual kernels and the pipeline optimization (versions V0--V7
-        with streams, events, fusion and CUDA Graphs), their tests, the Linux/cluster scripts, the \texttt{nvprof}
-        profiling on the cluster (\texttt{docs/cluster\_results.md}) and the revision of this report.
-\end{itemize}
+
+\smallskip\noindent{\small
+\begin{tabular}{@{}l >{\raggedright\arraybackslash}p{5.55cm} r@{}}
+\toprule
+Name & Work & \% \\
+\midrule
+Diogo Oliveira & GELU and attention kernels (base and optimized versions) and their tests; block-size selection;
+                 attention vs.\ sequence length benchmark; Windows benchmark script; report & 50 \\
+\midrule
+André Nunes    & LayerNorm, softmax and residual kernels (base and optimized versions); pipelines V0--V7 and
+                 their tests; Linux and cluster scripts; \texttt{nvprof} profiling on the cluster; report revision & 50 \\
+\bottomrule
+\end{tabular}}
 
 \section*{Comments}
 \begin{itemize}
@@ -501,8 +506,6 @@ The work was split equally between the two members (50\,\% / 50\,\%).
         RTX 3060 metrics were collected with Nsight Compute. The file \texttt{docs/cluster\_results.md} has
         the full Quadro M2000 results: \texttt{nvprof} metrics, registers and block size of every kernel, and the times of the
         256 combinations of kernel and pipeline versions, measured on \texttt{bulbasaur-2}.
-  \item Parts of the code and of this report were prepared with the help of AI assistants (Claude and Gemini);
-        all results were produced and checked by running the code.
 \end{itemize}
 
 \end{document}
