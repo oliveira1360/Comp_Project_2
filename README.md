@@ -10,7 +10,7 @@ CUDA implementation of the forward pass of one GPT-2-style transformer block:
    matrix multiplications.
 
 Every version is checked against the CPU reference in `src/reference/`. The analysis and the measurements are in
-[docs/report.pdf](docs/report.pdf), the full Quadro M2000 profiling tables and 256-case pipeline matrix are in
+[docs/report.pdf](docs/report.pdf), the full results on the cluster's Quadro M2000 are in
 [docs/cluster_results.md](docs/cluster_results.md), and the assignment is in [ComPar2627-Project2.pdf](ComPar2627-Project2.pdf).
 
 ## Requirements
@@ -20,7 +20,7 @@ Every version is checked against the CPU reference in `src/reference/`. The anal
 - CMake 3.18 or higher and a C++ compiler
 - Google Test, included as a submodule: `git submodule update --init`
 
-Developed and measured on Windows 11 (CUDA 13.5, MSVC 19.52, GeForce RTX 3060) and verified/profiled on the course
+Developed and measured on Windows 11 (CUDA 13.5, MSVC 19.52, GeForce RTX 3060) and tested on the course's
 Linux cluster (CUDA 11.2, Quadro M2000). The GPU architecture is detected automatically when CMake configures the project.
 
 ## Quick start

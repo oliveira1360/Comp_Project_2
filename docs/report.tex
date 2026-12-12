@@ -19,6 +19,7 @@
 \definecolor{cpu}{RGB}{214,39,40}
 \definecolor{naive}{RGB}{150,150,150}
 \definecolor{tiled}{RGB}{31,119,180}
+\definecolor{quadro}{RGB}{255,127,14}
 \lstset{basicstyle=\ttfamily\scriptsize,columns=fullflexible,frame=single,framesep=2pt,
         keywordstyle=\bfseries,language=C++,morekeywords={__global__,__shared__,__syncthreads}}
 \pgfplotsset{every axis/.append style={tick label style={font=\scriptsize},label style={font=\scriptsize},
@@ -303,19 +304,32 @@ out[query_pos] = weighted_values / running_sum;
 \begin{figure}[t]
 \centering
 \begin{tikzpicture}
-\begin{axis}[width=\columnwidth, height=4.6cm, xmode=log, ymode=log, log basis x=2,
-  xlabel={sequence length $T$}, ylabel={time ($\mu$s, log scale)},
-  xtick={32,64,128,256,512,1024}, xticklabels={32,64,128,256,512,1024}, xmin=24, xmax=2000, ymin=4, ymax=60000,
-  legend style={at={(0.03,0.97)},anchor=north west}, legend cell align=left,
+\begin{axis}[name=time, scale only axis, width=3.55cm, height=3.1cm, xmode=log, ymode=log, log basis x=2,
+  xlabel={sequence length $T$}, ylabel={time ($\mu$s, log scale)}, ylabel shift=-4pt,
+  title={\scriptsize\strut RTX 3060: time}, title style={yshift=-5pt},
+  xtick={32,64,128,256,512,1024}, xticklabels={32,64,128,256,512,1024}, xticklabel style={font=\tiny},
+  xmin=22, xmax=3000, ymin=4, ymax=900000,
+  legend style={at={(0.02,0.99)},anchor=north west,font=\tiny}, legend cell align=left,
   point meta=explicit symbolic, nodes near coords, nodes near coords style={font=\tiny}]
-\addplot[naive,thick,mark=*,mark options={fill=naive},nodes near coords style={anchor=south,text=black}] coordinates {(32,318)[318] (64,838)[838] (128,2604)[2,604] (256,9563)[9,563]};
-\addplot[tiled,thick,mark=square*,mark options={fill=tiled},nodes near coords style={anchor=north west,text=black}] coordinates {(32,12.4)[12.4 (25.6$\times$)] (64,30.3)[30.3 (27.6$\times$)]
-  (128,92.4)[92.4 (28.2$\times$)] (256,302)[302 (31.6$\times$)] (512,1113)[1,113] (1024,4239)[4,239]};
+\addplot[naive,thick,mark=*,mark size=1.5pt,mark options={fill=naive},nodes near coords style={anchor=south,text=black}]
+  coordinates {(32,318)[318] (64,838)[838] (128,2604)[2,604] (256,9563)[9,563]};
+\addplot[tiled,thick,mark=square*,mark size=1.5pt,mark options={fill=tiled},nodes near coords style={anchor=north west,inner sep=2pt,text=black}]
+  coordinates {(32,12.4)[12.4] (64,30.3)[30.3] (128,92.4)[92.4] (256,302)[302] (512,1113)[1,113] (1024,4239)[4,239]};
 \legend{V1 (base), V2 (tiled)}
 \end{axis}
+\begin{axis}[at={(time.south east)}, anchor=south west, xshift=0.85cm, scale only axis, width=3.0cm, height=3.1cm,
+  ybar=0pt, bar width=8pt, ymin=0, ymax=88, enlarge x limits=0.18, xtick=data,
+  symbolic x coords={32,64,128,256}, xticklabel style={font=\tiny}, xlabel={sequence length $T$}, ylabel={speed-up of V2 over V1}, ylabel shift=-4pt,
+  title={\scriptsize\strut Both GPUs: speed-up}, title style={yshift=-5pt}, xtick pos=bottom,
+  legend style={at={(0.02,0.99)},anchor=north west,font=\tiny}, legend cell align=left, legend image code/.code={\fill[#1] (0cm,-0.07cm) rectangle (0.2cm,0.1cm);},
+  nodes near coords, nodes near coords style={font=\tiny,text=black,/pgf/number format/fixed,/pgf/number format/precision=0}]
+\addplot[fill=tiled,draw=none] coordinates {(32,25.6) (64,27.6) (128,28.2) (256,31.6)};
+\addplot[fill=quadro,draw=none] coordinates {(32,23.5) (64,28.4) (128,33.5) (256,62.7)};
+\legend{RTX 3060, Quadro M2000}
+\end{axis}
 \end{tikzpicture}
-\caption{Attention time vs.\ sequence length on the RTX 3060 ($B=8$, $NH=4$, $HS=64$), timed with \texttt{cudaEvent} by
-\texttt{attention\_scaling} (median of 3 runs). In brackets: speed-up over V1 in the same runs.}
+\caption{Attention for several sequence lengths ($B=8$, $NH=4$, $HS=64$), timed with \texttt{cudaEvent} by
+\texttt{attention\_scaling} (median of 3 runs). V1 stops at $T=256$.}
 \label{fig:scaling}
 \end{figure}
 
@@ -394,12 +408,11 @@ one thread, so there are only 1,024 (LayerNorm) or 4,096 (softmax) threads, and 
         and softmax uses the fast \texttt{\_\_expf} and \texttt{\_\_fdividef} intrinsics.
 \end{itemize}
 
-Figure~\ref{fig:kernels} shows the result. V2 is the big step (6.0$\times$ for LayerNorm, 9.6$\times$ for
-softmax): 32$\times$ more threads keep all SMs busy (active warps 2\,\%/10\,\% $\rightarrow$ 75\,\%) and coalescing
-(12.5\,\% $\rightarrow$ 100\,\% efficiency on the Quadro) raises bandwidth from 9\,\% to 51\,\% (LayerNorm) and 17\,\% to
-78\,\% (softmax). V3 cuts another 25\,\% and 12\,\% by caching the row in registers with \texttt{float4} (0 spills;
-32 and 18 regs): 8.0$\times$ and 10.9$\times$ faster than V1 (50$\times$ and 110$\times$ over CPU). V4 adds no gain
-(and risks cancellation in single-pass variance): V3 already reads each row once and softmax uses 85\,\% of bandwidth.
+Figure~\ref{fig:kernels} shows the result. Most of the gain comes from V2 (6.0$\times$ for LayerNorm, 9.6$\times$ for
+softmax): 32$\times$ more threads keep all SMs busy, and the coalesced accesses (load efficiency on the Quadro goes from
+12.5\,\% to 100\,\%) raise the bandwidth used from 9\,\% to 51\,\% (LayerNorm) and from 17\,\% to 78\,\% (softmax). V3 reads
+each row only once, keeps it in registers without spills, and is 8.0$\times$ and 10.9$\times$ faster than V1. V4 is not
+faster: it has no reads left to save, and its single-pass variance is less accurate.
 
 \subsection{Residual: float4}
 Residual V2 uses \texttt{float4}. As for GELU, the gain is small
@@ -474,8 +487,8 @@ The work was split equally between the two members (50\,\% / 50\,\%).
   \item \textbf{Diogo Oliveira}: GELU and attention kernels (base and optimized versions, block-size selection),
         their tests, the Windows benchmark script \texttt{run\_all.ps1} and the main report draft.
   \item \textbf{André Nunes}: LayerNorm, softmax and residual kernels and the pipeline optimization (versions V0--V7
-        with streams, events, fusion and CUDA Graphs), their tests, the Linux/cluster scripts, exhaustive \texttt{nvprof}
-        cluster profiling (\texttt{docs/cluster\_results.md}) and report revision.
+        with streams, events, fusion and CUDA Graphs), their tests, the Linux/cluster scripts, the \texttt{nvprof}
+        profiling on the cluster (\texttt{docs/cluster\_results.md}) and the revision of this report.
 \end{itemize}
 
 \section*{Comments}
@@ -485,9 +498,9 @@ The work was split equally between the two members (50\,\% / 50\,\%).
         project builds and passes all tests with CUDA 11.2.
         One command rebuilds and tests everything: \texttt{run\_all.ps1} (Windows) or \texttt{run\_all.sh} (Linux), in \texttt{scripts/local}.
   \item \texttt{nvprof}, used by \texttt{bench\_pipeline.sh} and \texttt{bench\_all.sh}, does not support Ampere GPUs;
-        RTX 3060 metrics were collected with Nsight Compute. The complete Quadro M2000 profiling tables (15 \texttt{nvprof}
-        hardware counters, \texttt{ptxas} register/spill counts, Occupancy API block sizes, and all 256 Cartesian
-        kernel/pipeline combinations validated on \texttt{bulbasaur-2}) are in the supplementary file \texttt{docs/cluster\_results.md}.
+        RTX 3060 metrics were collected with Nsight Compute. The file \texttt{docs/cluster\_results.md} has
+        the full Quadro M2000 results: \texttt{nvprof} metrics, registers and block size of every kernel, and the times of the
+        256 combinations of kernel and pipeline versions, measured on \texttt{bulbasaur-2}.
   \item Parts of the code and of this report were prepared with the help of AI assistants (Claude and Gemini);
         all results were produced and checked by running the code.
 \end{itemize}

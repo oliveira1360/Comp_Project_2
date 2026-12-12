@@ -1,27 +1,29 @@
-# Cluster Profiling & Exhaustive Pipeline Benchmark Report (NVIDIA Quadro M2000)
+# Results on the cluster (Quadro M2000)
 
-Supplementary experimental data for **Project 2 — CUDA Kernels and Pipeline for a GPT-2 Transformer Block**  
-*Computação Paralela 2026/27 — NOVA FCT, Departamento de Informática*  
-**Authors:** Diogo Oliveira (77474) & André Nunes (77077)
+Extra results for Project 2, CUDA Kernels and Pipeline for a GPT-2 Transformer Block.
+Computação Paralela 2026/27, NOVA FCT. Authors: Diogo Oliveira (77474) and André Nunes (77077).
 
-> **Main Report:** [`docs/report.pdf`](report.pdf) | **LaTeX Source:** [`docs/report.tex`](report.tex) | **Benchmark Suite:** [`scripts/cluster/bench_all.sh`](../scripts/cluster/bench_all.sh)
-
----
-
-## Table of Contents
-1. [Test Environment & Executive Summary](#1-test-environment--executive-summary)
-2. [Standalone Kernels — Timings, Validation, Occupancy API & `ptxas` Resources](#2-standalone-kernels--timings-validation-occupancy-api--ptxas-resources)
-3. [Standalone Kernels — Complete `nvprof` Hardware Metrics (15 Counters)](#3-standalone-kernels--complete-nvprof-hardware-metrics-15-counters)
-4. [End-to-End Pipeline — GPU Activity Breakdown (`nvprof`)](#4-end-to-end-pipeline--gpu-activity-breakdown-nvprof)
-5. [Single-Op Ablation & Top 10 Global Configurations](#5-single-op-ablation--top-10-global-configurations)
-6. [Full Cartesian Pipeline Matrix — All 256 Combinations (32 × 8)](#6-full-cartesian-pipeline-matrix--all-256-combinations-32--8)
-7. [Reproducibility](#7-reproducibility)
+The analysis is in [report.pdf](report.pdf). These tables come from
+[bench_all.sh](../scripts/cluster/bench_all.sh), except where another source is given.
 
 ---
 
-## 1. Test Environment & Executive Summary
+## Contents
+1. [Test environment and summary](#1-test-environment-and-summary)
+2. [Kernels: times, block sizes and registers](#2-kernels-times-block-sizes-and-registers)
+3. [Kernels: `nvprof` metrics](#3-kernels-nvprof-metrics)
+4. [Pipeline: GPU time per operation](#4-pipeline-gpu-time-per-operation)
+5. [Effect of each kernel and fastest configurations](#5-effect-of-each-kernel-and-fastest-configurations)
+6. [Times of all 256 combinations](#6-times-of-all-256-combinations)
+7. [How to reproduce](#7-how-to-reproduce)
 
-All measurements in this document were collected in a single automated run of `./scripts/cluster/bench_all.sh --metrics-mode kernels` on the course profiling cluster node (`bulbasaur-2`), where NVIDIA hardware performance counters are enabled (`RmProfilingAdminOnly: 0`).
+---
+
+## 1. Test environment and summary
+
+Except for the standalone kernel timings, all measurements in this document were collected in one run of `./scripts/cluster/bench_all.sh --metrics-mode kernels` on the cluster node `bulbasaur-2`, where users can read the hardware counters (`RmProfilingAdminOnly: 0`).
+
+The standalone kernel timings (the table below and the median, min and speedup columns of Table 2.1) come from `bulbasaur-1`, a node with the same GPU model and CUDA version, and were taken with the GPU warm: an idle Quadro M2000 runs at a lower SM clock (797 MHz at the start, 1227 MHz after warming up), which makes the first kernels look slower. All suites were run back to back nine times, the first two runs were discarded, and the values are the median and the minimum of the other seven.
 
 | Property | Value |
 | :--- | :--- |
@@ -30,47 +32,63 @@ All measurements in this document were collected in a single automated run of `.
 | **CUDA Toolkit / Driver** | CUDA `11.2.152` (`nvcc -O3 -arch=sm_52`) / Driver `470.256.02` |
 | **Profiling Counters** | `nvprof` enabled (`RmProfilingAdminOnly: 0`) |
 | **Reference Block Shape** | `B = 8`, `T = 128`, `C = 256`, `NH = 4`, `HS = 64`, `FFN = 1024`, `eps = 1e-5` |
-| **Validation Gate (`-DCHECK`)** | **6 / 6 Google Test suites PASSED** (all 93 tests) |
-| **Timed Runs per Case** | 3 independent Release runs (`cudaEvent`: 100 launches for GELU/Res/LN, 50 for Softmax, 20 for Attention, 200 forward passes for `block_forward`) |
+| **Tests (`-DCHECK` build)** | all 93 tests in the 6 suites pass |
+| **Timed Runs per Case** | Kernels: 7 Release runs after 2 warm-up runs (`cudaEvent`: 100 launches for GELU/Res/LN, 50 for Softmax, 20 for Attention). Pipeline: 3 Release runs of 200 forward passes |
 | **CPU Reference Baseline** | `1393.6567 ms` / forward pass (`./bin/block_forward 1 cpu`) |
 
-### Headline Results on Quadro M2000
+### Main results
 
 | Benchmark | Baseline (V1 / V0) | Best Optimized | Speedup | Status |
 | :--- | :---: | :---: | :---: | :-: |
-| **GELU** (`2^20` floats) | `0.1542 ms` (V1) | `0.1331 ms` (V2 `float4`) | **1.16×** | PASS |
-| **Residual Add** (`2^20` floats) | `0.1943 ms` (V1) | `0.1952 ms` (V2 `float4`) | **1.00×** *(DRAM-bound)* | PASS |
-| **LayerNorm** (`1024 × 256`) | `0.3323 ms` (V1) | `0.0353 ms` (V3) / `0.0350 ms` (V4) | **9.41× / 9.49×** | PASS |
-| **Softmax** (`4096 × 128`) | `1.3963 ms` (V1) | `0.0678 ms` (V3) / `0.0676 ms` (V4) | **20.59× / 20.66×** | PASS |
-| **Causal Attention** (`8×128×4×64`) | `14.4735 ms` (V1) | `0.3451 ms` (V2 tiled + online softmax) | **41.94×** | PASS |
+| **GELU** (`2^20` floats) | `0.1233 ms` (V1) | `0.1238 ms` (V2) | **1.00×** *(no gain, DRAM-bound)* | PASS |
+| **Residual Add** (`2^20` floats) | `0.1819 ms` (V1) | `0.1825 ms` (V2) | **1.00×** *(no gain, DRAM-bound)* | PASS |
+| **LayerNorm** (`1024 × 256`) | `0.2249 ms` (V1) | `0.0316 ms` (V3) / `0.0314 ms` (V4) | **7.12× / 7.16×** | PASS |
+| **Softmax** (`4096 × 128`) | `1.3062 ms` (V1) | `0.0625 ms` (V3) / `0.0624 ms` (V4) | **20.90× / 20.93×** | PASS |
+| **Causal Attention** (`8×128×4×64`) | `11.7680 ms` (V1) | `0.3443 ms` (V2) | **34.18×** | PASS |
+| **Causal Attention, longer sequence** (`8×256×4×64`) | `77.3126 ms` (V1) | `1.2336 ms` (V2) | **62.7×** *(largest kernel gain)* | PASS |
 | **End-to-End Block (256 cases)** | `14.3124 ms` (`V0`, all V1) | **`1.7414 ms`** (`V7 batch_streams`, best kernels) | **8.22× vs V0 / 800.31× vs CPU** | **256/256 PASS** |
 
 ---
 
-## 2. Standalone Kernels — Timings, Validation, Occupancy API & `ptxas` Resources
+## 2. Kernels: times, block sizes and registers
 
-Every kernel launcher (except Attention V2, whose 256-thread block size is fixed by the 8-warp tiling algorithm) delegates block-size selection to `include/launch_config.h` (`occupancy_block_size` and grid-aware `block_size_for_grid`).
+The launchers choose the block size with `occupancy_block_size` and `block_size_for_grid`, in `include/launch_config.h`. The exception is attention V2, which always uses 256 threads (8 warps) because the tiling depends on it.
 
-### Table 2.1 — All 14 Standalone Kernel Versions
+### Table 2.1: All kernel versions
 
-| Kernel | Ver | Shape | Avg (ms) | Min (ms) | Speedup vs V1 | `nvprof` GPU Avg | Max Abs Diff | Grid × Block *(Occupancy API)* | Regs | `cmem[0]` / `[2]` | Stack / Spills | Dyn. SMem | Status |
+| Kernel | Ver | Shape | Median (ms) | Min (ms) | Speedup vs V1 | `nvprof` GPU Avg | Max Abs Diff | Grid × Block *(Occupancy API)* | Regs | `cmem[0]` / `[2]` | Stack / Spills | Dyn. SMem | Status |
 | :--- | :-: | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
-| **GELU** | V1 | `1,048,576` | 0.1542 | 0.1541 | 1.00× | 206.62 µs | `2.38e-07` | `(1024,1,1) × 1024` | 9 | 340B / 28B | `0B` / `0B` | `0B` | PASS |
-| **GELU** | **V2** | `1,048,576` | **0.1331** | **0.1330** | **1.16×** | **132.56 µs** | `2.38e-07` | `(256,1,1) × 1024` | 15 | 340B / 28B | `0B` / `0B` | `0B` | PASS |
-| **Residual** | **V1** | `1,048,576` | **0.1943** | **0.1942** | 1.00× | **194.20 µs** | `0` | `(1024,1,1) × 1024` | 8 | 348B / 0B | `0B` / `0B` | `0B` | PASS |
-| **Residual** | V2 | `1,048,576` | 0.1952 | 0.1951 | 1.00× | 194.63 µs | `0` | `(256,1,1) × 1024` | 20 | 348B / 0B | `0B` / `0B` | `0B` | PASS |
-| **LayerNorm** | V1 | `1024 × 256` | 0.3323 | 0.3322 | 1.00× | 332.97 µs | `7.15e-07` | `(16,1,1) × 64` | 31 | 364B / 24B | `0B` / `0B` | `0B` | PASS |
-| **LayerNorm** | V2 | `1024 × 256` | 0.0632 | 0.0631 | 5.26× | 59.22 µs | `1.19e-06` | `(32,1,1) × 1024` | 31 | 364B / 16B | `0B` / `0B` | `0B` | PASS |
-| **LayerNorm** | **V3** | `1024 × 256` | 0.0353 | 0.0353 | 9.41× | 34.93 µs | `1.43e-06` | `(32,1,1) × 1024` | 32 | 364B / 12B | `0B` / `0B` | `0B` | PASS |
-| **LayerNorm** | **V4** | `1024 × 256` | **0.0350** | **0.0350** | **9.49×** | **34.61 µs** | `1.43e-06` | `(32,1,1) × 1024` | 32 | 364B / 12B | `0B` / `0B` | `0B` | PASS |
-| **Softmax** | V1 | `4096 × 128` | 1.3963 | 1.2789 | 1.00× | 1,290.1 µs | `1.49e-08` | `(13,1,1) × 320` | 27 | 344B / 24B | `0B` / `0B` | `0B` | PASS |
-| **Softmax** | V2 | `4096 × 128` | 0.0864 | 0.0863 | 16.16× | 90.75 µs | `4.10e-08` | `(128,1,1) × 1024` | 26 | 344B / 28B | `0B` / `0B` | `0B` | PASS |
-| **Softmax** | **V3** | `4096 × 128` | 0.0678 | 0.0677 | 20.59× | 67.27 µs | `4.10e-08` | `(128,1,1) × 1024` | 18 | 344B / 24B | `0B` / `0B` | `0B` | PASS |
-| **Softmax** | **V4** | `4096 × 128` | **0.0676** | **0.0676** | **20.66×** | **67.03 µs** | `3.73e-08` | `(128,1,1) × 1024` | 17 | 344B / 4B | `0B` / `0B` | `0B` | PASS |
-| **Attention** | V1 | `8×128×4×64` | 14.4735 | 12.2064 | 1.00× | 11,899 µs | `1.79e-07` | `(13,1,1) × 320` | 32 | 368B / 36B | **`1024B`** / `0B` | `0B` | PASS |
-| **Attention** | **V2** | `8×128×4×64` | **0.3451** | **0.3446** | **41.94×** | **349.81 µs** | `1.79e-07` | `(16,4,8) × 256` | 32 | 368B / 24B | `0B` / `0B` | `18.25 KB` | PASS |
+| **GELU** | **V1** | `1,048,576` | **0.1233** | **0.1232** | **1.00×** | 206.62 µs | `2.38e-07` | `(1024,1,1) × 1024` | 9 | 340B / 28B | `0B` / `0B` | `0B` | PASS |
+| **GELU** | V2 | `1,048,576` | 0.1238 | 0.1237 | 1.00× | 132.56 µs | `2.38e-07` | `(256,1,1) × 1024` | 15 | 340B / 28B | `0B` / `0B` | `0B` | PASS |
+| **Residual** | **V1** | `1,048,576` | **0.1819** | **0.1818** | **1.00×** | 194.20 µs | `0` | `(1024,1,1) × 1024` | 8 | 348B / 0B | `0B` / `0B` | `0B` | PASS |
+| **Residual** | V2 | `1,048,576` | 0.1825 | 0.1824 | 1.00× | 194.63 µs | `0` | `(256,1,1) × 1024` | 20 | 348B / 0B | `0B` / `0B` | `0B` | PASS |
+| **LayerNorm** | V1 | `1024 × 256` | 0.2249 | 0.2249 | 1.00× | 332.97 µs | `7.15e-07` | `(16,1,1) × 64` | 31 | 364B / 24B | `0B` / `0B` | `0B` | PASS |
+| **LayerNorm** | V2 | `1024 × 256` | 0.0461 | 0.0460 | 4.88× | 59.22 µs | `1.19e-06` | `(32,1,1) × 1024` | 31 | 364B / 16B | `0B` / `0B` | `0B` | PASS |
+| **LayerNorm** | V3 | `1024 × 256` | 0.0316 | 0.0315 | 7.12× | 34.93 µs | `1.43e-06` | `(32,1,1) × 1024` | 32 | 364B / 12B | `0B` / `0B` | `0B` | PASS |
+| **LayerNorm** | **V4** | `1024 × 256` | **0.0314** | **0.0314** | **7.16×** | 34.61 µs | `1.43e-06` | `(32,1,1) × 1024` | 32 | 364B / 12B | `0B` / `0B` | `0B` | PASS |
+| **Softmax** | V1 | `4096 × 128` | 1.3062 | 1.3015 | 1.00× | 1,290.1 µs | `1.49e-08` | `(13,1,1) × 320` | 27 | 344B / 24B | `0B` / `0B` | `0B` | PASS |
+| **Softmax** | V2 | `4096 × 128` | 0.0646 | 0.0645 | 20.22× | 90.75 µs | `4.10e-08` | `(128,1,1) × 1024` | 26 | 344B / 28B | `0B` / `0B` | `0B` | PASS |
+| **Softmax** | V3 | `4096 × 128` | 0.0625 | 0.0624 | 20.90× | 67.27 µs | `4.10e-08` | `(128,1,1) × 1024` | 18 | 344B / 24B | `0B` / `0B` | `0B` | PASS |
+| **Softmax** | **V4** | `4096 × 128` | **0.0624** | **0.0624** | **20.93×** | 67.03 µs | `3.73e-08` | `(128,1,1) × 1024` | 17 | 344B / 4B | `0B` / `0B` | `0B` | PASS |
+| **Attention** | V1 | `8×128×4×64` | 11.7680 | 11.7668 | 1.00× | 11,899 µs | `1.79e-07` | `(13,1,1) × 320` | 32 | 368B / 36B | **`1024B`** / `0B` | `0B` | PASS |
+| **Attention** | **V2** | `8×128×4×64` | **0.3443** | **0.3439** | **34.18×** | 349.81 µs | `1.79e-07` | `(16,4,8) × 256` | 32 | 368B / 24B | `0B` / `0B` | `18.25 KB` | PASS |
 
-### Table 2.2 — Shared Pipeline Kernels & Attention V2 Template Instantiations (`ptxas` + Occupancy API)
+*(The `nvprof` GPU Avg column comes from the profiling run on `bulbasaur-2`, without the warm-up runs, so it can be higher than the `cudaEvent` times; the largest difference is GELU V1, the first kernel profiled.)*
+
+### Table 2.2: Attention speed-up and sequence length
+
+Median of 3 runs of `./bin/attention_scaling` on `bulbasaur-1` (`B = 8`, `NH = 4`, `HS = 64`; every output checked against the CPU reference). The gain of V2 grows with `T` up to **62.7×** at `T = 256`, the longest sequence V1 supports.
+
+| `T` | V1 (ms) | V2 (ms) | Speedup |
+| :-: | :-: | :-: | :-: |
+| 32 | 0.97 | 0.0411 | 23.5× |
+| 64 | 3.05 | 0.1076 | 28.4× |
+| 128 | 11.58 | 0.3457 | 33.5× |
+| **256** | 77.31 | 1.2336 | **62.7×** |
+| 512 | — *(limit of V1: 256)* | 4.6728 | — |
+| 1024 | — *(limit of V1: 256)* | 18.2893 | — |
+
+### Table 2.3: Pipeline kernels and attention V2 for each head size
 
 | Kernel / Template Instance | Grid × Block *(in V5)* | `nvprof` First Launch | Regs | `cmem[0]` / `[2]` | Stack Frame | Spill Loads / Stores |
 | :--- | :---: | :---: | :-: | :-: | :-: | :-: |
@@ -81,15 +99,15 @@ Every kernel launcher (except Attention V2, whose 256-thread block size is fixed
 | `attention_forward_kernel_v2<HS=96>` | — | — | 32 | 368B / 24B | `0B` | `0B` / `0B` |
 | `attention_forward_kernel_v2<HS=128>` | — | — | 40 | 368B / 24B | `0B` | `0B` / `0B` |
 
-> **Occupancy API adaptation on 6 SMs:** On large grids, `occupancy_block_size` picks `1024` threads/block. On small grids, `block_size_for_grid` automatically shrinks the block size to keep at least 2 blocks per SM (`64` threads → `16` blocks for LayerNorm V1; `320` threads → `13` blocks for Softmax V1, Attention V1, and Strided Naive Attention).
+The occupancy API chooses 1024 threads per block on this GPU. When that would give fewer than two blocks per SM, `block_size_for_grid` uses smaller blocks: 64 threads for LayerNorm V1 (16 blocks) and 320 for softmax V1 and both naive attention kernels (13 blocks).
 
 ---
 
-## 3. Standalone Kernels — Complete `nvprof` Hardware Metrics (15 Counters)
+## 3. Kernels: `nvprof` metrics
 
-All 15 Maxwell (`sm_52`) hardware efficiency, throughput, stall, and local-memory counters collected via `nvprof --metrics` across all 14 standalone kernel versions.
+Collected with `nvprof --metrics` for the 14 kernel versions.
 
-### Table 3.1 — Global Memory Coalescing, Transactions per Request & DRAM / L2 Throughput
+### Table 3.1: Coalescing and memory throughput
 
 | Kernel | Ver | `gld_eff` | `gst_eff` | `gld_tx/req` | `gst_tx/req` | DRAM Util. | DRAM Read | DRAM Write | DRAM Total | L2 Read | L2 Write |
 | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :-: |
@@ -108,9 +126,9 @@ All 15 Maxwell (`sm_52`) hardware efficiency, throughput, stall, and local-memor
 | **Attention** | V1 | **12.50%** | **12.50%** | 14.00 | 25.88 | Low (2) | 4.54 GB/s | 5.91 GB/s | 10.45 GB/s | 88.62 GB/s | 43.46 GB/s |
 | **Attention** | V2 | **100.00%** | **100.00%** | 64.00 | 4.00 | Low (2) | 8.47 GB/s | 2.93 GB/s | 11.40 GB/s | 45.33 GB/s | **2.82 GB/s** |
 
-*(Note on `tx/req`: on `sm_52`, a fully coalesced 32-lane `float4` request fetches 512 B = 16 sectors of 32 B (`gst_tx/req = 16.0`), vs 128 B = 4 sectors for scalar `float` (`gst_tx/req = 4.0`). Uncoalesced scalar stores in V1 hit the worst case of `32.0` transactions per request.)*
+`tx/req` is the number of memory transactions per request. On this GPU a coalesced store of one `float` per lane takes 4 transactions of 32 B and a `float4` store takes 16. The uncoalesced stores of V1 take 32, one per lane.
 
-### Table 3.2 — Occupancy, Warp Stall Reasons & Local Memory Transactions
+### Table 3.2: Occupancy, stall reasons and local memory
 
 | Kernel | Ver | Achieved Occupancy | `stall_memory_dep` | `stall_exec_dep` | `stall_sync` | `local_load_tx` | `local_store_tx` | Primary Limiter |
 | :--- | :-: | :-: | :-: | :-: | :-: | :-: | :-: | :--- |
@@ -126,20 +144,20 @@ All 15 Maxwell (`sm_52`) hardware efficiency, throughput, stall, and local-memor
 | **Softmax** | V2 | **86.84%** | 44.25% | 18.76% | 0.00% | 0 | 0 | Repeated L2 reads (3 passes) |
 | **Softmax** | V3 | 76.46% | 54.94% | 15.03% | 0.00% | 0 | 0 | DRAM bandwidth (~57 GB/s) |
 | **Softmax** | V4 | 75.93% | 57.86% | 14.88% | 0.00% | 0 | 0 | DRAM bandwidth (~57 GB/s) |
-| **Attention** | V1 | **24.29%** | **92.94%** | 4.86% | 0.00% | **210,944** | **112,640** | Local memory spills + redundant K/V loads |
+| **Attention** | V1 | **24.29%** | **92.94%** | 4.86% | 0.00% | **210,944** | **112,640** | `scores[256]` in local memory + redundant K/V loads |
 | **Attention** | V2 | **60.23%** | **7.94%** | **64.62%** | 9.02% | **0** | **0** | Compute / FMA dependency (tiled in SMem) |
 
-### Key Hardware Takeaways
-1. **Attention V1 → V2 (`41.94×`):** Eliminating `float scores[256]` (`1024 B` per-thread stack frame) via shared-memory tiling + online softmax reduced local memory traffic from **323,584 transactions to `0`**, cut L2 write throughput by **15.4×** (`43.46 → 2.82 GB/s`), increased coalescing from `12.5% → 100%`, and flipped the kernel from severely memory-stalled (`92.94%`) to compute-bound (`64.62%` execution dependency, only `7.94%` memory dependency).
-2. **LayerNorm & Softmax V1 → V2 → V3 (`9.41×` / `20.59×`):** Moving to one warp per row lifted occupancy (`8.25% → 90.14%` LN, `33.55% → 86.84%` Softmax) and coalescing (`12.5% → 100%`). Adding `float4` + register caching in V3 kept all values in registers with **`0 bytes` of register spills** (`32` regs LN, `18` regs Softmax), cutting L2 read traffic by more than half (`75.81 → 29.40 GB/s` LN; `67.71 → 28.96 GB/s` Softmax) and saturating DRAM throughput (`54–57 GB/s`).
-3. **Why LayerNorm V4 and Softmax V4 tie with V3:** Once V3 reads each row only once and approaches the effective DRAM ceiling of the Quadro M2000 (~57–60 GB/s), reducing arithmetic (single-pass variance in LN V4, `__expf`/`__fdividef` in Softmax V4) yields `< 0.5%` gain (`stall_exec_dep` drops while `stall_memory_dep` increases). LayerNorm V3 remains preferable to V4 for better numerical stability (avoids catastrophic cancellation in `E[x^2] - E[x]^2`).
-4. **Element-wise Bandwidth Ceiling (Residual & GELU):** Residual V1 already achieves `100%` load/store efficiency and `High (7)` DRAM utilization (`60.18 GB/s`), leaving zero room for `float4` (`1.00×`). GELU V1 had higher arithmetic stall (`18.58%` from `tanhf`), so `float4` vectorization pushed DRAM throughput from `50.39 → 58.28 GB/s` (`1.16×`).
+### What the metrics show
+- **Attention:** V1 keeps `float scores[256]` on the stack of each thread (1024 B), which is in local memory. V2 does not store the scores, so the local memory transactions go from 323,584 to 0. Its accesses are coalesced (load efficiency goes from 12.5% to 100%), and the stalls waiting for memory drop from 93% to 8%. V2 now waits mostly for its own arithmetic (65% of the stalls).
+- **LayerNorm and softmax:** with one warp per row (V2), occupancy goes from 8% to 90% in LayerNorm and from 34% to 87% in softmax, and the accesses become coalesced. V3 keeps the row in registers, without spills, and reads it only once. The L2 read throughput falls from 76 to 29 GB/s (LayerNorm) and from 68 to 29 GB/s (softmax), and the DRAM throughput reaches 54 and 57 GB/s.
+- **V4 of LayerNorm and softmax:** less than 1% faster than V3. V3 already reads each row once and its DRAM throughput is close to the highest we measured (60 GB/s, in the residual kernel), so doing less arithmetic does not help. We use LayerNorm V3 because computing the variance as `E[x^2] - E[x]^2` loses precision.
+- **GELU and residual:** V1 already has 100% load and store efficiency, so `float4` has nothing to improve. With the GPU warm, both versions take the same time. GELU V1 has a lower DRAM throughput than V2 in Table 3.1 (50 against 58 GB/s) because that run had no warm-up.
 
 ---
 
-## 4. End-to-End Pipeline — GPU Activity Breakdown (`nvprof`)
+## 4. Pipeline: GPU time per operation
 
-### Table 4.1 — Percentage of GPU Time per Operation (201 Passes: 1 Warm-Up + 200 Timed)
+### Table 4.1: Share of the GPU time of each operation (201 passes, the first is a warm-up)
 
 | Operation / Kernel | `V0` All V1 *(14.31 ms)* | `V0` Best LN3 *(2.02 ms)* | `V5` Strided *(1.90 ms)* | `V6` CUDA Graph *(1.90 ms)* | `V7` Batch Streams *(1.74 ms)* |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -152,14 +170,13 @@ All 15 Maxwell (`sm_52`) hardware efficiency, throughput, stall, and local-memor
 | **LayerNorm** (V1 / V3 `float4`) | 3.13% *(222.9 µs ×2)* | 3.06% *(31.0 µs ×2)* | 1.63% *(31.2 µs ×1)* | 1.61% *(30.7 µs ×1)* | 1.48% *(20.2 µs ×1)* |
 | **H2D / D2H Transfers** *(setup + check)* | 0.01% | 0.11% | 0.11% | 0.11% | 0.09% |
 
-> **Why `V7 batch_streams` beats `V6 cuda_graph` on the Quadro M2000 (`1.7414 ms` vs `1.8943 ms`, `-8.1%`):**  
-> After optimizing all five kernels, cuBLAS SGEMMs dominate **~67–70%** of GPU execution. Splitting `B = 8` into two concurrent non-blocking streams (`B = 4` each) allows the two half-batch streams to overlap SGEMM tail waves and short kernels across the 6 Maxwell SMs, reducing wall time well below single-stream `V5`/`V6` (where CUDA Graph launch savings are negligible compared to the ~1.9 ms GPU compute time).
+V7 is 8.1% faster than V6 on this GPU (1.7414 against 1.8943 ms). It splits the batch into two halves (`B = 4`) on two streams, so kernels of the two halves run at the same time. V6 only saves launch overhead, which is small in a pass of 1.9 ms. Section 3.1 of the report compares the timelines.
 
 ---
 
-## 5. Single-Op Ablation & Top 10 Global Configurations
+## 5. Effect of each kernel and fastest configurations
 
-### Table 5.1 — 9 Representative Configurations (Baseline, Single-Op Isolation & Best Combined)
+### Table 5.1: Changing one kernel at a time
 
 | Description | Config Tag | `V0` base (ms) | `V0` vs Base | `V5` strided (ms) | `V6` graph (ms) | `V7` batch (ms) | `V7` vs `V0` Base | `V7` vs CPU |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -173,7 +190,7 @@ All 15 Maxwell (`sm_52`) hardware efficiency, throughput, stall, and local-memor
 | **Best combined (LN V3)** | **`ln3_gelu2_res2_attn2`** | **2.0151** | **7.10×** | 1.9016 | 1.9017 | **1.7414** | **8.22×** | **800.31×** |
 | **Best combined (LN V4)** | **`ln4_gelu2_res2_attn2`** | 2.0453 | 7.00× | **1.8984** | **1.8943** | **1.7414** | **8.22×** | **800.31×** |
 
-### Table 5.2 — Top 10 Fastest Configurations Across All 256 Cartesian Runs
+### Table 5.2: The 10 fastest configurations
 
 | Rank | Config `(LN, GELU, RES, ATTN)` | Pipeline | Avg (ms) | Min (ms) | Speedup vs CPU | Speedup vs `V0` Base | Max Abs Diff | Status |
 | :-: | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :-: |
@@ -190,11 +207,11 @@ All 15 Maxwell (`sm_52`) hardware efficiency, throughput, stall, and local-memor
 
 ---
 
-## 6. Full Cartesian Pipeline Matrix — All 256 Combinations (32 × 8)
+## 6. Times of all 256 combinations
 
-All 256 combinations (`LN ∈ {1,2,3,4} × GELU ∈ {1,2} × RES ∈ {1,2} × ATTN ∈ {1,2} × Pipeline ∈ {V0..V7}`) passed CPU reference validation (`max abs diff ≤ 5.25e-06`, tolerance `2e-2`). Every cell reports the average time in **ms/forward pass** over 3 runs × 200 timed GPU passes (600 passes per cell).
+All 256 combinations (`LN ∈ {1,2,3,4} × GELU ∈ {1,2} × RES ∈ {1,2} × ATTN ∈ {1,2} × Pipeline ∈ {V0..V7}`) match the CPU reference (`max abs diff ≤ 5.25e-06`, tolerance `2e-2`). Each cell is the average time of one forward pass in ms, over 3 runs of 200 passes.
 
-### Table 6.1A — Naive Attention (`ATTN = 1`, 16 Configs × 8 Pipelines = 128 Cases)
+### Table 6.1: Attention V1
 
 | Config `(LN,G,R,A)` | V0 base | V1 async | V2 qkv_str | V3 fused | V4 mem_r | V5 strided | V6 graph | V7 batch |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -215,7 +232,7 @@ All 256 combinations (`LN ∈ {1,2,3,4} × GELU ∈ {1,2} × RES ∈ {1,2} × AT
 | `(4,2,1,1)` | 13.7446 | 13.7267 | 13.6461 | 13.5886 | 13.6642 | 14.5207 | 14.5268 | 11.6984 |
 | `(4,2,2,1)` | 13.7298 | 13.7291 | 13.5953 | 13.6435 | 13.6303 | 14.5305 | 14.5188 | 11.7249 |
 
-### Table 6.1B — Tiled Attention (`ATTN = 2`, 16 Configs × 8 Pipelines = 128 Cases)
+### Table 6.2: Attention V2
 
 | Config `(LN,G,R,A)` | V0 base | V1 async | V2 qkv_str | V3 fused | V4 mem_r | V5 strided | V6 graph | V7 batch |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -236,20 +253,30 @@ All 256 combinations (`LN ∈ {1,2,3,4} × GELU ∈ {1,2} × RES ∈ {1,2} × AT
 | `(4,2,1,2)` | 2.0342 | 2.0504 | 1.9439 | 1.9161 | 1.9144 | 1.9029 | 1.8983 | 1.7451 |
 | **`(4,2,2,2)`** *(best LN V4)* | 2.0453 | 2.0487 | 1.9504 | 1.9272 | 1.9185 | 1.8984 | **1.8943** | **1.7414** |
 
-> **Additivity check:** Across all 256 cases, kernel gains compose almost strictly additively because the operations run sequentially per stream. The global optimum (`1.7414 ms`) is reached jointly by `ln3_gelu2_res2_attn2` and `ln4_gelu2_res2_attn2` on `V7 batch_streams` (`800.31×` over CPU, `8.22×` over `V0` baseline).
+The fastest time (1.7414 ms) is the same with LayerNorm V3 and V4, both with V7 and V2 of the other kernels.
 
 ---
 
-## 7. Reproducibility
+## 7. How to reproduce
 
-Run the full validation, `ptxas`, Occupancy API, 15-metric `nvprof`, and 256-case pipeline benchmark on a profiling-enabled cluster node (`RmProfilingAdminOnly: 0`, e.g. `bulbasaur-2`):
+Run all tests, metrics and the 256 combinations on a node where the hardware counters are enabled, such as `bulbasaur-2`:
 
 ```bash
 nohup ./scripts/cluster/bench_all.sh --metrics-mode kernels > bench_all.log 2>&1 &
 tail -f bench_all.log
 ```
 
-Then fetch the resulting timestamped directory locally:
+For the kernel times with the GPU warm, run the suites back to back and ignore the first two runs:
+
+```bash
+for run in 1 2 3 4 5 6 7 8 9; do
+    for suite in gelu residual layernorm softmax attention; do
+        ./bin/${suite}_forward_test --gtest_filter='*Forward.V?:Gelu.V?'
+    done
+done
+```
+
+Then copy the results of `bench_all.sh` to your computer:
 
 ```bash
 ./scripts/cluster/fetch_results.sh
