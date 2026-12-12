@@ -413,35 +413,46 @@ against \SI{14.7}{\micro s} for the separate kernels of the same pass (17\,\% le
 against \SI{75.9}{\micro s} on the Quadro (19\,\% less).
 
 \subsection{Summary of the kernel optimizations}\label{sec:summary}
-In Table~\ref{tab:summary} each version keeps the optimizations of the previous ones; the pipeline uses the best one (bold).
+In Table~\ref{tab:summary} each version keeps the optimizations of the previous ones; the pipeline uses the version in bold.
 
 \begin{table}[t]
 \centering\footnotesize
 \caption{Optimizations of each kernel (Nsight Compute times; speed-up over V1 of the same kernel).}
 \label{tab:summary}
 \setlength{\tabcolsep}{3pt}
-\begin{tabular}{@{}l l p{4.35cm} r r@{}}
+\begin{tabular}{@{}l l >{\raggedright\arraybackslash}p{4.45cm} r r@{}}
 \toprule
 Kernel & Ver. & Optimization & $\mu$s & Speed-up \\
 \midrule
-GELU      & V1 & one thread per element & 27.4 & 1.00$\times$ \\
-          & \textbf{V2} & vectorized memory accesses (\texttt{float4}) & \textbf{26.6} & \textbf{1.03$\times$} \\
+GELU      & V1 & none (one thread per element) & 27.4 & 1.00$\times$ \\
+          & \textbf{V2} & \textbf{Memory vectorization}: \texttt{float4} accesses & \textbf{26.6} & \textbf{1.03$\times$} \\
 \midrule
-Residual  & V1 & one thread per element & 39.0 & 1.00$\times$ \\
-          & \textbf{V2} & vectorized memory accesses (\texttt{float4}); fused with LayerNorm in the pipeline & \textbf{37.1} & \textbf{1.05$\times$} \\
+Residual  & V1 & none (one thread per element) & 39.0 & 1.00$\times$ \\
+          & \textbf{V2} & \textbf{Memory vectorization}: \texttt{float4} accesses & \textbf{37.1} & \textbf{1.05$\times$} \\
+          &    & \textbf{Kernel fusion} with LayerNorm (pipeline) & & \\
 \midrule
-LayerNorm & V1 & one thread per row & 62.5 & 1.00$\times$ \\
-          & V2 & one warp per row; coalesced accesses; warp-shuffle tree reduction & 10.5 & 6.0$\times$ \\
-          & \textbf{V3} & \texttt{float4} accesses; row cached in registers (one global read) & \textbf{7.81} & \textbf{8.0$\times$} \\
-          & V4 & single-pass mean and variance ($\sum x$, $\sum x^2$) & 8.10 & 7.7$\times$ \\
+LayerNorm & V1 & none (one thread per row) & 62.5 & 1.00$\times$ \\
+          & V2 & \textbf{Memory coalescing}: one warp per row & 10.5 & 6.0$\times$ \\
+          &    & \textbf{Warp-shuffle reduction}: tree sum & & \\
+          & \textbf{V3} & \textbf{Memory vectorization}: \texttt{float4} accesses & \textbf{7.81} & \textbf{8.0$\times$} \\
+          &    & \textbf{Register caching}: row read only once & & \\
+          & V4 & \textbf{Single-pass variance}: $\sum x$ and $\sum x^2$ & 8.10 & 7.7$\times$ \\
 \midrule
-Softmax   & V1 & one thread per row & 120.9 & 1.00$\times$ \\
-          & V2 & one warp per row; coalesced accesses; warp-shuffle max and sum & 12.6 & 9.6$\times$ \\
-          & \textbf{V3} & \texttt{float4} accesses; row cached in registers (single pass over memory) & \textbf{11.1} & \textbf{10.9$\times$} \\
-          & V4 & fast-math intrinsics (\texttt{\_\_expf}, \texttt{\_\_fdividef}) & 11.3 & 10.7$\times$ \\
+Softmax   & V1 & none (one thread per row) & 120.9 & 1.00$\times$ \\
+          & V2 & \textbf{Memory coalescing}: one warp per row & 12.6 & 9.6$\times$ \\
+          &    & \textbf{Warp-shuffle reduction}: max and sum & & \\
+          & \textbf{V3} & \textbf{Memory vectorization}: \texttt{float4} accesses & \textbf{11.1} & \textbf{10.9$\times$} \\
+          &    & \textbf{Register caching}: row read only once & & \\
+          & V4 & \textbf{Fast math}: \texttt{\_\_expf}, \texttt{\_\_fdividef} & 11.3 & 10.7$\times$ \\
 \midrule
-Attention & V1 & one thread per query & 2798 & 1.00$\times$ \\
-          & \textbf{V2} & shared-memory tiling of K/V; one warp per query; online softmax; padding against bank conflicts; causal tile skipping; \texttt{float4} tile loads; head size as template parameter (loop unrolling) & \textbf{94.4} & \textbf{29.6$\times$} \\
+Attention & V1 & none (one thread per query) & 2798 & 1.00$\times$ \\
+          & \textbf{V2} & \textbf{Shared-memory tiling} of K and V & \textbf{94.4} & \textbf{29.6$\times$} \\
+          &    & \textbf{More parallelism}: one warp per query & & \\
+          &    & \textbf{Online softmax}: scores not stored & & \\
+          &    & \textbf{Padding}: avoids bank conflicts & & \\
+          &    & \textbf{Causal skipping} of unused tiles & & \\
+          &    & \textbf{Memory vectorization}: \texttt{float4} tile loads & & \\
+          &    & \textbf{Loop unrolling}: $HS$ as template & & \\
 \bottomrule
 \end{tabular}
 \end{table}
