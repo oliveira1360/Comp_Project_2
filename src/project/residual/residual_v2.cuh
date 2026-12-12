@@ -4,7 +4,6 @@
 // Residual V2: 128-bit float4 vectorized addition (4 floats/thread) + scalar tail
 // + occupancy-chosen block size (fallback to V1 if pointers are not 16-byte aligned).
 
-#include <cstdint>
 #include <cuda_runtime.h>
 #include "launch_config.h"
 #include "residual_v1_base.cuh"
@@ -34,17 +33,17 @@ static inline void residual_forward_v2(float* d_out, const float* d_a,
     if (N <= 0) return;
 
     const bool aligned16 =
-        (reinterpret_cast<std::uintptr_t>(d_out) % 16 == 0) &&
-        (reinterpret_cast<std::uintptr_t>(d_a) % 16 == 0) &&
-        (reinterpret_cast<std::uintptr_t>(d_b) % 16 == 0);
+        is_float4_aligned(d_out) && is_float4_aligned(d_a) && is_float4_aligned(d_b);
 
     if (!aligned16) {
         residual_forward_v1(d_out, d_a, d_b, N, stream);
         return;
     }
 
-    static const int block = occupancy_block_size(residual_forward_kernel_v2);
+    static const int max_block = occupancy_block_size(residual_forward_kernel_v2);
+    static const int sm_count = device_sm_count();
     const int threads = (N + 3) / 4;
+    const int block = block_size_for_grid(max_block, threads, sm_count);
     const int grid = (threads + block - 1) / block;
     residual_forward_kernel_v2<<<grid, block, 0, stream>>>(d_out, d_a, d_b, N);
 }

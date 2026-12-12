@@ -94,10 +94,10 @@ static void free_stream_ctx_v3(const StreamCtxV3 &ctx) {
 
 // Enqueues one forward pass combining concurrent Q/K/V GEMMs, fused Res1+LN2,
 // and in-place GELU.
-static void gpu_forward_v3(int version, AttentionKernel attention, const StreamCtxV3 &ctx,
+static void gpu_forward_v3(const KernelConfig &cfg, const StreamCtxV3 &ctx,
                            const Params &d, const GpuBuffersV3 &b) {
     // 1. Pre-attention LayerNorm on Stream 0.
-    layernorm_forward(version, b.ln1_out, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
+    layernorm_forward(cfg.layernorm, b.ln1_out, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
 
     // 2. FORK: signal on GPU when b.ln1_out is ready for Q, K, V projections.
     CUDA_CHECK(cudaEventRecord(ctx.ev_ln1, STREAM_ZERO));
@@ -121,35 +121,31 @@ static void gpu_forward_v3(int version, AttentionKernel attention, const StreamC
     CUDA_CHECK(cudaStreamWaitEvent(STREAM_ZERO, ctx.ev_v, DEFAULT_CUDA_FLAGS));
 
     // 5. Attention and output projection on Stream 0.
-    attention_forward(static_cast<int>(attention), b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
+    attention_forward(static_cast<int>(cfg.attention), b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
     linear_forward_cublas(ctx.cublas_main, b.attn_proj_out, b.attn_out, d.attn_proj_w, ROWS, C, C);
 
-    // 6. Fused Residual 1 + LayerNorm 2 in a single kernel launch.
-    // NOTE: block size depends on the target GPU (SM count/occupancy) and may
-    // require tuning (e.g., 32/64/128); with ROWS=1024, block=128 yields only
-    // 8 blocks, which can under-utilize GPUs with more than 8 SMs.
-    constexpr int fused_block = 128; // TODO: tune block size for the target GPU
+    // 6. Fused Residual 1 + LayerNorm 2 in a single kernel launch (block size via launch_config.h).
     fused_residual_layernorm_forward(
         b.resid1, b.ln2_out, d.x, b.attn_proj_out, d.ln2_w, d.ln2_b,
-        ROWS, C, EPS, fused_block, STREAM_ZERO);
+        ROWS, C, EPS, STREAM_ZERO);
 
     // 7. FFN with in-place GELU (reuses b.ffn1_out, avoiding b.gelu_out allocation).
     linear_forward_cublas(ctx.cublas_main, b.ffn1_out, b.ln2_out, d.ffn1_w, ROWS, C, FFN);
-    gelu_forward(gelu_version_for(version), b.ffn1_out, b.ffn1_out, ROWS * FFN);
+    gelu_forward(cfg.gelu, b.ffn1_out, b.ffn1_out, ROWS * FFN);
     linear_forward_cublas(ctx.cublas_main, b.ffn2_out, b.ffn1_out, d.ffn2_w, ROWS, FFN, C);
-    residual_forward(residual_version_for(version), b.resid2, b.resid1, b.ffn2_out, ROWS * C);
+    residual_forward(cfg.residual, b.resid2, b.resid1, b.ffn2_out, ROWS * C);
 }
 
 } // namespace
 
-void run_gpu_v3_fused(int version, AttentionKernel attention, const Params &h, float *out) {
+void run_gpu_v3_fused(const KernelConfig &cfg, const Params &h, float *out) {
     // Untimed setup: copy inputs/weights, allocate 11 buffers, streams, cuBLAS handles, events.
     Params d = copy_params_to_device(h);
     GpuBuffersV3 b = make_gpu_buffers_v3();
     StreamCtxV3 ctx = make_stream_ctx_v3();
 
     // Untimed warm-up pass.
-    gpu_forward_v3(version, attention, ctx, d, b);
+    gpu_forward_v3(cfg, ctx, d, b);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     // Timed region: GPU_REPS consecutive forward passes measured on Stream 0.
@@ -157,14 +153,14 @@ void run_gpu_v3_fused(int version, AttentionKernel attention, const Params &h, f
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
     CUDA_CHECK(cudaEventRecord(start, STREAM_ZERO));
-    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v3(version, attention, ctx, d, b);
+    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v3(cfg, ctx, d, b);
     CUDA_CHECK(cudaEventRecord(stop, STREAM_ZERO));
     CUDA_CHECK(cudaEventSynchronize(stop));
 
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU (kernel v%d, attn v%d, pipeline v3-fused): %.4f ms/forward pass (avg over %d)\n",
-           version, static_cast<int>(attention), ms / GPU_REPS, GPU_REPS);
+    printf("GPU (ln v%d, gelu v%d, res v%d, attn v%d, pipeline v3-fused): %.4f ms/forward pass (avg over %d)\n",
+           cfg.layernorm, cfg.gelu, cfg.residual, static_cast<int>(cfg.attention), ms / GPU_REPS, GPU_REPS);
 
     // Copy final result back to host for CPU reference validation.
     CUDA_CHECK(cudaMemcpy(out, b.resid2, ROWS * C * sizeof(float), cudaMemcpyDeviceToHost));

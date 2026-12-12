@@ -97,10 +97,10 @@ static void free_stream_ctx_v4(const StreamCtxV4 &ctx) {
 
 // Enqueues one forward pass using ping-pong buffers, concurrent Q/K/V GEMMs,
 // fused Res1+LN2, and vectorized GELU V2 (float4) in place.
-static void gpu_forward_v4(int version, AttentionKernel attention, const StreamCtxV4 &ctx,
+static void gpu_forward_v4(const KernelConfig &cfg, const StreamCtxV4 &ctx,
                            const Params &d, const GpuBuffersV4 &b) {
     // 1. LN1: d.x -> b.tmp_a.
-    layernorm_forward(version, b.tmp_a, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
+    layernorm_forward(cfg.layernorm, b.tmp_a, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
 
     // 2. FORK: signal on GPU when b.tmp_a (ln1_out) is ready.
     CUDA_CHECK(cudaEventRecord(ctx.ev_ln1, STREAM_ZERO));
@@ -124,34 +124,31 @@ static void gpu_forward_v4(int version, AttentionKernel attention, const StreamC
     CUDA_CHECK(cudaStreamWaitEvent(STREAM_ZERO, ctx.ev_v, DEFAULT_CUDA_FLAGS));
 
     // 5. Attention (writes b.tmp_a) -> Output projection (b.tmp_a -> b.tmp_b).
-    attention_forward(static_cast<int>(attention), b.tmp_a, b.q, b.k, b.v, B, T, NH, HS);
+    attention_forward(static_cast<int>(cfg.attention), b.tmp_a, b.q, b.k, b.v, B, T, NH, HS);
     linear_forward_cublas(ctx.cublas_main, b.tmp_b, b.tmp_a, d.attn_proj_w, ROWS, C, C);
 
     // 6. Fused Residual 1 + LayerNorm 2: (d.x + b.tmp_b) -> b.resid1 and b.tmp_a (ln2_out).
-    //    Uses block = 64 -> 16 blocks for ROWS = 1024 to improve SM distribution.
-    constexpr int fused_block = 64;
     fused_residual_layernorm_forward(
         b.resid1, b.tmp_a, d.x, b.tmp_b, d.ln2_w, d.ln2_b,
-        ROWS, C, EPS, fused_block, STREAM_ZERO);
+        ROWS, C, EPS, STREAM_ZERO);
 
-    // 7. FFN path: FFN1 (b.tmp_a -> b.ffn_buf) -> in-place GELU V2 (float4)
-    //              -> FFN2 (b.ffn_buf -> b.tmp_b) -> Residual 2 (b.resid1 + b.tmp_b -> b.tmp_a).
+    // 7. FFN path: FFN1 (b.tmp_a -> b.ffn_buf) -> in-place GELU -> FFN2 -> Residual 2.
     linear_forward_cublas(ctx.cublas_main, b.ffn_buf, b.tmp_a, d.ffn1_w, ROWS, C, FFN);
-    gelu_forward(2, b.ffn_buf, b.ffn_buf, ROWS * FFN); // Per-op best kernel: float4 V2
+    gelu_forward(cfg.gelu, b.ffn_buf, b.ffn_buf, ROWS * FFN);
     linear_forward_cublas(ctx.cublas_main, b.tmp_b, b.ffn_buf, d.ffn2_w, ROWS, FFN, C);
-    residual_forward(residual_version_for(version), b.tmp_a, b.resid1, b.tmp_b, ROWS * C);
+    residual_forward(cfg.residual, b.tmp_a, b.resid1, b.tmp_b, ROWS * C);
 }
 
 } // namespace
 
-void run_gpu_v4_mem_reuse(int version, AttentionKernel attention, const Params &h, float *out) {
+void run_gpu_v4_mem_reuse(const KernelConfig &cfg, const Params &h, float *out) {
     // Untimed setup: copy inputs/weights, allocate 7 ping-pong buffers, streams, cuBLAS, events.
     Params d = copy_params_to_device(h);
     GpuBuffersV4 b = make_gpu_buffers_v4();
     StreamCtxV4 ctx = make_stream_ctx_v4();
 
     // Untimed warm-up pass.
-    gpu_forward_v4(version, attention, ctx, d, b);
+    gpu_forward_v4(cfg, ctx, d, b);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     // Timed region: GPU_REPS consecutive forward passes measured on Stream 0.
@@ -159,14 +156,14 @@ void run_gpu_v4_mem_reuse(int version, AttentionKernel attention, const Params &
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
     CUDA_CHECK(cudaEventRecord(start, STREAM_ZERO));
-    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v4(version, attention, ctx, d, b);
+    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v4(cfg, ctx, d, b);
     CUDA_CHECK(cudaEventRecord(stop, STREAM_ZERO));
     CUDA_CHECK(cudaEventSynchronize(stop));
 
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU (kernel v%d, attn v%d, pipeline v4-mem_reuse): %.4f ms/forward pass (avg over %d)\n",
-           version, static_cast<int>(attention), ms / GPU_REPS, GPU_REPS);
+    printf("GPU (ln v%d, gelu v%d, res v%d, attn v%d, pipeline v4-mem_reuse): %.4f ms/forward pass (avg over %d)\n",
+           cfg.layernorm, cfg.gelu, cfg.residual, static_cast<int>(cfg.attention), ms / GPU_REPS, GPU_REPS);
 
     // Final output resides in b.tmp_a.
     CUDA_CHECK(cudaMemcpy(out, b.tmp_a, ROWS * C * sizeof(float), cudaMemcpyDeviceToHost));

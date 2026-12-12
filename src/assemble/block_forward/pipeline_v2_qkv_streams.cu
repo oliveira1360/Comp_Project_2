@@ -104,10 +104,10 @@ static void free_stream_ctx_v2(const StreamCtxV2 &ctx) {
 }
 
 // Enqueues one forward pass with concurrent Q, K, V GEMMs and zero D2D copies.
-static void gpu_forward_v2(int version, AttentionKernel attention, const StreamCtxV2 &ctx,
+static void gpu_forward_v2(const KernelConfig &cfg, const StreamCtxV2 &ctx,
                            const Params &d, const GpuBuffersV2 &b) {
     // 1. Pre-attention LayerNorm on Stream 0.
-    layernorm_forward(version, b.ln1_out, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
+    layernorm_forward(cfg.layernorm, b.ln1_out, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
 
     // 2. FORK: signal on GPU when b.ln1_out is ready for Q, K, and V projections.
     CUDA_CHECK(cudaEventRecord(ctx.ev_ln1, STREAM_ZERO));
@@ -131,27 +131,27 @@ static void gpu_forward_v2(int version, AttentionKernel attention, const StreamC
     CUDA_CHECK(cudaStreamWaitEvent(STREAM_ZERO, ctx.ev_v, DEFAULT_CUDA_FLAGS));
 
     // 5. Attention, output projection, residual add, and FFN path on Stream 0.
-    attention_forward(static_cast<int>(attention), b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
+    attention_forward(static_cast<int>(cfg.attention), b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
     linear_forward_cublas(ctx.cublas_main, b.attn_proj_out, b.attn_out, d.attn_proj_w, ROWS, C, C);
-    residual_forward(residual_version_for(version), b.resid1, d.x, b.attn_proj_out, ROWS * C);
+    residual_forward(cfg.residual, b.resid1, d.x, b.attn_proj_out, ROWS * C);
 
-    layernorm_forward(version, b.ln2_out, b.resid1, d.ln2_w, d.ln2_b, ROWS, C, EPS);
+    layernorm_forward(cfg.layernorm, b.ln2_out, b.resid1, d.ln2_w, d.ln2_b, ROWS, C, EPS);
     linear_forward_cublas(ctx.cublas_main, b.ffn1_out, b.ln2_out, d.ffn1_w, ROWS, C, FFN);
-    gelu_forward(gelu_version_for(version), b.gelu_out, b.ffn1_out, ROWS * FFN);
+    gelu_forward(cfg.gelu, b.gelu_out, b.ffn1_out, ROWS * FFN);
     linear_forward_cublas(ctx.cublas_main, b.ffn2_out, b.gelu_out, d.ffn2_w, ROWS, FFN, C);
-    residual_forward(residual_version_for(version), b.resid2, b.resid1, b.ffn2_out, ROWS * C);
+    residual_forward(cfg.residual, b.resid2, b.resid1, b.ffn2_out, ROWS * C);
 }
 
 } // namespace
 
-void run_gpu_v2_qkv_streams(int version, AttentionKernel attention, const Params &h, float *out) {
+void run_gpu_v2_qkv_streams(const KernelConfig &cfg, const Params &h, float *out) {
     // Untimed setup: copy inputs/weights, allocate 12 buffers, streams, cuBLAS handles, events.
     Params d = copy_params_to_device(h);
     GpuBuffersV2 b = make_gpu_buffers_v2();
     StreamCtxV2 ctx = make_stream_ctx_v2();
 
     // Untimed warm-up pass (initializes all four cuBLAS handles/workspaces).
-    gpu_forward_v2(version, attention, ctx, d, b);
+    gpu_forward_v2(cfg, ctx, d, b);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     // Timed region: GPU_REPS consecutive forward passes measured on Stream 0.
@@ -159,14 +159,14 @@ void run_gpu_v2_qkv_streams(int version, AttentionKernel attention, const Params
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
     CUDA_CHECK(cudaEventRecord(start, STREAM_ZERO));
-    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v2(version, attention, ctx, d, b);
+    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v2(cfg, ctx, d, b);
     CUDA_CHECK(cudaEventRecord(stop, STREAM_ZERO));
     CUDA_CHECK(cudaEventSynchronize(stop));
 
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU (kernel v%d, attn v%d, pipeline v2-qkv_streams): %.4f ms/forward pass (avg over %d)\n",
-           version, static_cast<int>(attention), ms / GPU_REPS, GPU_REPS);
+    printf("GPU (ln v%d, gelu v%d, res v%d, attn v%d, pipeline v2-qkv_streams): %.4f ms/forward pass (avg over %d)\n",
+           cfg.layernorm, cfg.gelu, cfg.residual, static_cast<int>(cfg.attention), ms / GPU_REPS, GPU_REPS);
 
     // Copy final result back to host for CPU reference validation.
     CUDA_CHECK(cudaMemcpy(out, b.resid2, ROWS * C * sizeof(float), cudaMemcpyDeviceToHost));

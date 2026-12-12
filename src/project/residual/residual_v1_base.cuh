@@ -4,6 +4,7 @@
 // Residual V1 (baseline): 1 thread per element (scalar float addition).
 
 #include <cuda_runtime.h>
+#include "launch_config.h"
 
 __global__ static void residual_forward_kernel(float* out, const float* a, const float* b, int N) {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -15,7 +16,9 @@ __global__ static void residual_forward_kernel(float* out, const float* a, const
 static inline void residual_forward_v1(float* d_out, const float* d_a,
                                        const float* d_b, const int N,
                                        cudaStream_t stream) {
-    constexpr int block = 256; // TODO: test with other values
+    static const int max_block = occupancy_block_size(residual_forward_kernel);
+    static const int sm_count = device_sm_count();
+    const int block = block_size_for_grid(max_block, N, sm_count);
     const int grid = (N + block - 1) / block;
     residual_forward_kernel<<<grid, block, 0, stream>>>(d_out, d_a, d_b, N);
 }

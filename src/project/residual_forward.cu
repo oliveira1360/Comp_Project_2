@@ -8,6 +8,12 @@
 
 void residual_forward(const int version, float* d_out, const float* d_a,
                       const float* d_b, const int N, cudaStream_t stream) {
+    if (N < 0) {
+        std::cerr << "residual_forward: N must not be negative (got " << N << ")" << std::endl;
+        std::exit(1);
+    }
+    if (N == 0) return;
+
     switch (version) {
         case 1:
             residual_forward_v1(d_out, d_a, d_b, N, stream);

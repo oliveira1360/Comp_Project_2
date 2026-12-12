@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cuda_runtime.h>
+#include "launch_config.h"
 
 // Sum `val` across all 32 lanes via direct register-to-register swaps (5 steps: 16->8->4->2->1).
 __device__ static __forceinline__ float warp_reduce_sum(float val) {
@@ -64,8 +65,10 @@ __global__ static void softmax_forward_kernel_v2(float* out, const float* inp,
 
 static inline void softmax_forward_v2(float* d_out, const float* d_inp,
                                       const int rows, const int C) {
-    constexpr int warps_per_block = 4; // 128 threads/block -> 1024 blocks for rows=4096
-    constexpr int block = warps_per_block * 32;
+    static const int max_block = occupancy_block_size(softmax_forward_kernel_v2);
+    static const int sm_count = device_sm_count();
+    const int block = block_size_for_grid(max_block, rows * kWarpSize, sm_count);
+    const int warps_per_block = block / kWarpSize;
     const int grid = (rows + warps_per_block - 1) / warps_per_block;
     softmax_forward_kernel_v2<<<grid, block>>>(d_out, d_inp, rows, C);
 }

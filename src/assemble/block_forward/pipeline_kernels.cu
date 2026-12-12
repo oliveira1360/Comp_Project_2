@@ -13,10 +13,10 @@
 
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
 #include <cstdlib>
 #include <iostream>
 #include <cuda_runtime.h>
+#include "launch_config.h"
 #include "pipeline_common.h"
 
 namespace {
@@ -172,22 +172,22 @@ void fused_residual_layernorm_forward(float *resid_out, float *ln_out,
                                       const float *a, const float *b,
                                       const float *weight, const float *bias,
                                       const int rows, const int channels, const float eps,
-                                      const int block_size, cudaStream_t stream) {
+                                      cudaStream_t stream) {
+    if (rows <= 0 || channels <= 0) return;
     const bool aligned16 =
-        (reinterpret_cast<std::uintptr_t>(resid_out) % 16 == 0) &&
-        (reinterpret_cast<std::uintptr_t>(ln_out) % 16 == 0) &&
-        (reinterpret_cast<std::uintptr_t>(a) % 16 == 0) &&
-        (reinterpret_cast<std::uintptr_t>(b) % 16 == 0) &&
-        (reinterpret_cast<std::uintptr_t>(weight) % 16 == 0) &&
-        (reinterpret_cast<std::uintptr_t>(bias) % 16 == 0);
+        is_float4_aligned(resid_out) && is_float4_aligned(ln_out) &&
+        is_float4_aligned(a) && is_float4_aligned(b) &&
+        is_float4_aligned(weight) && is_float4_aligned(bias);
     if (channels % 4 != 0 || channels > FUSED_MAX_VEC * 32 * 4 || !aligned16) {
         std::cerr << "fused_residual_layernorm_forward: requires aligned16 and C%4==0, C<="
                   << (FUSED_MAX_VEC * 32 * 4) << " (got C=" << channels << ")" << std::endl;
         std::exit(1);
     }
 
-    const int block = (block_size >= 32 && block_size % 32 == 0) ? block_size : 128;
-    const int warps_per_block = block / 32;
+    static const int max_block = occupancy_block_size(fused_residual_layernorm_kernel);
+    static const int sm_count = device_sm_count();
+    const int block = block_size_for_grid(max_block, rows * kWarpSize, sm_count);
+    const int warps_per_block = block / kWarpSize;
     const int grid = (rows + warps_per_block - 1) / warps_per_block;
     fused_residual_layernorm_kernel<<<grid, block, 0, stream>>>(
         resid_out, ln_out, a, b, weight, bias, rows, channels, eps);
@@ -204,7 +204,10 @@ void attention_strided_qkv_naive_forward(float *out, const float *qkv,
         std::exit(1);
     }
     const int total = batch * num_heads * seq_len;
-    constexpr int block = 128;
+    if (total <= 0) return;
+    static const int max_block = occupancy_block_size(attention_strided_qkv_naive_kernel);
+    static const int sm_count = device_sm_count();
+    const int block = block_size_for_grid(max_block, total, sm_count);
     const int grid = (total + block - 1) / block;
     attention_strided_qkv_naive_kernel<<<grid, block, 0, stream>>>(
         out, qkv, batch, seq_len, num_heads, head_size);

@@ -16,6 +16,13 @@ void layernorm_forward(const int version, float* d_out, const float* d_inp,
                         const float* d_weight, const float* d_bias,
                         const int rows, const int C, const float eps,
                         cudaStream_t stream) {
+    if (rows < 0 || C < 0) {
+        std::cerr << "layernorm_forward: rows and C must not be negative (got rows="
+                  << rows << ", C=" << C << ")" << std::endl;
+        std::exit(1);
+    }
+    if (rows == 0 || C == 0) return;
+
     switch (version) {
         case 1: {
             layernorm_forward_v1(d_out, d_inp, d_weight, d_bias, rows, C, eps, stream);

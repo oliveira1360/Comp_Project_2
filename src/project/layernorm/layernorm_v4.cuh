@@ -6,8 +6,8 @@
 
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
 #include <cuda_runtime.h>
+#include "launch_config.h"
 #include "layernorm_v2.cuh"
 
 constexpr int LN_V4_MAX_VEC = 2; // 2 float4/lane * 32 lanes * 4 floats = up to C=256 channels
@@ -80,18 +80,18 @@ static inline void layernorm_forward_v4(float* d_out, const float* d_inp,
                                         const int rows, const int C, const float eps,
                                         cudaStream_t stream) {
     const bool aligned16 =
-        (reinterpret_cast<std::uintptr_t>(d_inp) % 16 == 0) &&
-        (reinterpret_cast<std::uintptr_t>(d_out) % 16 == 0) &&
-        (reinterpret_cast<std::uintptr_t>(d_weight) % 16 == 0) &&
-        (reinterpret_cast<std::uintptr_t>(d_bias) % 16 == 0);
+        is_float4_aligned(d_inp) && is_float4_aligned(d_out) &&
+        is_float4_aligned(d_weight) && is_float4_aligned(d_bias);
 
     if (C % 4 != 0 || C > LN_V4_MAX_VEC * 32 * 4 || !aligned16) {
         layernorm_forward_v2(d_out, d_inp, d_weight, d_bias, rows, C, eps, stream);
         return;
     }
 
-    constexpr int warps_per_block = 4;
-    constexpr int block = warps_per_block * 32;
+    static const int max_block = occupancy_block_size(layernorm_forward_kernel_v4);
+    static const int sm_count = device_sm_count();
+    const int block = block_size_for_grid(max_block, rows * kWarpSize, sm_count);
+    const int warps_per_block = block / kWarpSize;
     const int grid = (rows + warps_per_block - 1) / warps_per_block;
     layernorm_forward_kernel_v4<<<grid, block, 0, stream>>>(
         d_out, d_inp, d_weight, d_bias, rows, C, eps);
