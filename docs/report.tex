@@ -50,7 +50,7 @@ without Q/K/V copies on an RTX 3060, and the batch split over two streams on the
 \textbf{Hardware and software.} Unless stated otherwise, the numbers come from an NVIDIA GeForce RTX 3060 12\,GB
 (Ampere, compute capability 8.6, 28 SMs, \SI{360}{GB/s} peak memory bandwidth~\cite{rtx30}),
 driver 621.47, CUDA 13.5, MSVC 19.52, Windows 11, Release build (\texttt{-O3}).
-The problem size is the assignment's reference block, a pre-LayerNorm GPT-2 transformer block~\cite{vaswani}
+The problem size is the assignment's reference block, a pre-LayerNorm GPT-2 transformer block~\cite{vaswani,llmc}
 with GELU activation~\cite{gelu}: $B=8$, $T=128$, $C=256$, $NH=4$ ($HS=64$).
 We also ran the project on the cluster (node \texttt{bulbasaur-1}: Quadro M2000, CUDA 11.2) to compare the
 two GPUs (Section~\ref{sec:cluster}).
@@ -282,7 +282,7 @@ V2 gives one block to 8 consecutive queries of the same $(b,h)$ and one \emph{wa
 over the keys in tiles of 32. Each K/V tile is loaded once from global memory into shared memory and then
 reused by the 8 queries of the block~\cite{tiling}, with a \texttt{\_\_syncthreads()} barrier before and after its use.
 Inside a tile, lane $j$ of the warp computes the score of key $j$, and the warp keeps a running maximum and sum
-(online softmax~\cite{onlinesoftmax}), so the scores never need to be stored. K and V rows are padded to $HS+1$ floats
+(online softmax~\cite{onlinesoftmax,flashattention}), so the scores never need to be stored. K and V rows are padded to $HS+1$ floats
 to avoid shared-memory bank conflicts, and tiles after the last query of the block are skipped (causal mask).
 
 \noindent\begin{minipage}{\columnwidth}
@@ -395,13 +395,11 @@ one thread, so there are only 1,024 (LayerNorm) or 4,096 (softmax) threads, and 
 \end{itemize}
 
 Figure~\ref{fig:kernels} shows the result. V2 is the big step (6.0$\times$ for LayerNorm, 9.6$\times$ for
-softmax): 32 times more threads keep all SMs busy (active warps go from 2\,\% and 10\,\% to about 75\,\%) and coalesced
-accesses raise the memory bandwidth used from 9\,\% to 51\,\% (LayerNorm) and from 17\,\% to 78\,\% (softmax). V3 cuts
-another 25\,\% and 12\,\% of the time by reading each row once with \texttt{float4}; it is the best version, 8.0$\times$
-(LayerNorm) and 10.9$\times$ (softmax) faster than V1 and 50$\times$ and 110$\times$ faster than the CPU. V4 does not
-improve it: V3 already reads the row once, so the single-pass variance saves no memory traffic, and softmax V3 already
-uses 85\,\% of the bandwidth, so faster arithmetic cannot help. The \texttt{cudaEvent}
-timings (standard deviation of \SI{4}{\micro s}) cannot separate V2, V3 and V4.
+softmax): 32$\times$ more threads keep all SMs busy (active warps 2\,\%/10\,\% $\rightarrow$ 75\,\%) and coalescing
+(12.5\,\% $\rightarrow$ 100\,\% efficiency on the Quadro) raises bandwidth from 9\,\% to 51\,\% (LayerNorm) and 17\,\% to
+78\,\% (softmax). V3 cuts another 25\,\% and 12\,\% by caching the row in registers with \texttt{float4} (0 spills;
+32 and 18 regs): 8.0$\times$ and 10.9$\times$ faster than V1 (50$\times$ and 110$\times$ over CPU). V4 adds no gain
+(and risks cancellation in single-pass variance): V3 already reads each row once and softmax uses 85\,\% of bandwidth.
 
 \subsection{Residual: float4}
 Residual V2 uses \texttt{float4}. As for GELU, the gain is small
@@ -474,9 +472,10 @@ are the next target.
 The work was split equally between the two members (50\,\% / 50\,\%).
 \begin{itemize}
   \item \textbf{Diogo Oliveira}: GELU and attention kernels (base and optimized versions, block-size selection),
-        their tests, the Windows benchmark script \texttt{run\_all.ps1} and this report.
+        their tests, the Windows benchmark script \texttt{run\_all.ps1} and the main report draft.
   \item \textbf{André Nunes}: LayerNorm, softmax and residual kernels and the pipeline optimization (versions V0--V7
-        with streams, events and CUDA Graphs), their tests and the scripts for Linux and the cluster.
+        with streams, events, fusion and CUDA Graphs), their tests, the Linux/cluster scripts, exhaustive \texttt{nvprof}
+        cluster profiling (\texttt{docs/cluster\_results.md}) and report revision.
 \end{itemize}
 
 \section*{Comments}
@@ -484,10 +483,12 @@ The work was split equally between the two members (50\,\% / 50\,\%).
   \item The main measurements were taken on a personal RTX 3060 under Windows; the cluster was used for
         Table~\ref{tab:cluster}, Figure~\ref{fig:kernelscluster} and the pipeline timelines (\texttt{nvprof}), and to confirm that the
         project builds and passes all tests with CUDA 11.2.
-        One command rebuilds the project and reruns every test and version: \texttt{run\_all.ps1}, in \texttt{scripts/local}.
-  \item \texttt{nvprof}, used by \texttt{bench\_pipeline.sh}, does not support Ampere GPUs; metrics were
-        collected with Nsight Compute instead.
-  \item Parts of the code and of this report were prepared with the help of an AI assistant (Claude);
+        One command rebuilds and tests everything: \texttt{run\_all.ps1} (Windows) or \texttt{run\_all.sh} (Linux), in \texttt{scripts/local}.
+  \item \texttt{nvprof}, used by \texttt{bench\_pipeline.sh} and \texttt{bench\_all.sh}, does not support Ampere GPUs;
+        RTX 3060 metrics were collected with Nsight Compute. The complete Quadro M2000 profiling tables (15 \texttt{nvprof}
+        hardware counters, \texttt{ptxas} register/spill counts, Occupancy API block sizes, and all 256 Cartesian
+        kernel/pipeline combinations validated on \texttt{bulbasaur-2}) are in the supplementary file \texttt{docs/cluster\_results.md}.
+  \item Parts of the code and of this report were prepared with the help of AI assistants (Claude and Gemini);
         all results were produced and checked by running the code.
 \end{itemize}
 
