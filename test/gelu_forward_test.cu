@@ -20,7 +20,7 @@
 #include "launch_config.h"
 
 /** Checks GELU `version` on 1M elements and prints the average time of 100 launches. */
-static void gelue_test(const int version) {
+static void check_gelu_and_print_time(const int version) {
     constexpr int N = 1 << 20; // 1M elements; big enough that timing isn't launch-overhead-dominated
     // Keep the test inputs reproducible; the fixed seed is intentional.
     std::srand(1234); // NOLINT(cert-msc51-cpp)
@@ -64,13 +64,13 @@ static void gelue_test(const int version) {
 /** Scalar kernel: one element per thread. */
 TEST(Gelu, V1) {
     constexpr auto version = 1;
-    gelue_test(version);
+    check_gelu_and_print_time(version);
 }
 
 /** Vectorized kernel: one float4 (4 elements) per thread. */
 TEST(Gelu, V2) {
     constexpr auto version = 2;
-    gelue_test(version);
+    check_gelu_and_print_time(version);
 }
 
 /**

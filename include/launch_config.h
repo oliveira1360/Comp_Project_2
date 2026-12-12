@@ -46,8 +46,8 @@ inline int device_sm_count() {
  * Block size for a 1D launch of `total_threads` threads that keeps every SM busy.
  *
  * The occupancy API (occupancy_block_size) only looks at one SM: for a small
- * grid its large blocks leave most SMs idle (attention V1 with 4,096 threads and
- * 768-thread blocks gets 6 blocks for 28 SMs). This returns `max_block` when the
+ * grid its large blocks are too few to give every SM a block, and the SMs
+ * without one stay idle. This returns `max_block` when the
  * grid already has at least `min_blocks_per_sm` blocks per SM, and otherwise the
  * largest multiple of the warp size that reaches that many blocks, never below
  * one warp.

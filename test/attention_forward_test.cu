@@ -49,13 +49,13 @@ struct AttentionShape {
 struct HostCase {
     std::vector<float> q, k, v, expected;
 
-    explicit HostCase(const AttentionShape &s)
-        : q(s.elements()), k(s.elements()), v(s.elements()), expected(s.elements()) {
-        fill_random(q.data(), s.elements(), -1.0f, 1.0f);
-        fill_random(k.data(), s.elements(), -1.0f, 1.0f);
-        fill_random(v.data(), s.elements(), -1.0f, 1.0f);
+    explicit HostCase(const AttentionShape &shape)
+        : q(shape.elements()), k(shape.elements()), v(shape.elements()), expected(shape.elements()) {
+        fill_random(q.data(), shape.elements(), -1.0f, 1.0f);
+        fill_random(k.data(), shape.elements(), -1.0f, 1.0f);
+        fill_random(v.data(), shape.elements(), -1.0f, 1.0f);
         attention_forward_cpu(expected.data(), q.data(), k.data(), v.data(),
-                              s.batch, s.seq_len, s.num_heads, s.head_size);
+                              shape.batch, shape.seq_len, shape.num_heads, shape.head_size);
     }
 };
 
@@ -91,7 +91,7 @@ constexpr float kTolerance = 1e-3f;
  * Runs attention `version` on the reference model shape, checks it against
  * the CPU oracle and prints the average time of `reps` launches.
  */
-void attention_forward_test(const int version) {
+void check_attention_and_print_time(const int version) {
     const AttentionShape shape{8, 128, 4, 64};  // C = 256, the assignment's reference model
     const int n = shape.elements();
     // Keep the test inputs reproducible; the fixed seed is intentional.
@@ -130,12 +130,12 @@ void attention_forward_test(const int version) {
 
 /** Naive kernel (one thread per query) on the reference shape. */
 TEST(AttentionForward, V1) {
-    attention_forward_test(1);
+    check_attention_and_print_time(1);
 }
 
 /** Shared-memory tiled kernel (one warp per query) on the reference shape. */
 TEST(AttentionForward, V2) {
-    attention_forward_test(2);
+    check_attention_and_print_time(2);
 }
 
 // ---------------------------------------------------------------------------
@@ -178,9 +178,9 @@ INSTANTIATE_TEST_SUITE_P(
         AttentionShape{1, 512, 2, 64},   // T = 2 * MAX_T: only V1 is limited by MAX_T
         AttentionShape{1, 1000, 1, 64}), // long T, not a multiple of 8 or 32
     [](const ::testing::TestParamInfo<AttentionShape> &info) {
-        const AttentionShape &s = info.param;
-        return "B" + std::to_string(s.batch) + "_T" + std::to_string(s.seq_len) +
-               "_NH" + std::to_string(s.num_heads) + "_HS" + std::to_string(s.head_size);
+        const AttentionShape &shape = info.param;
+        return "B" + std::to_string(shape.batch) + "_T" + std::to_string(shape.seq_len) +
+               "_NH" + std::to_string(shape.num_heads) + "_HS" + std::to_string(shape.head_size);
     });
 
 /**
@@ -191,24 +191,27 @@ INSTANTIATE_TEST_SUITE_P(
  */
 TEST(AttentionForwardV2, InterleavedQkvLayout) {
     const AttentionShape shape{2, 50, 4, 64};
-    const int c = shape.channels();
+    const int channels = shape.channels();
     const int rows = shape.batch * shape.seq_len;
     std::srand(99); // NOLINT(cert-msc51-cpp)
     const HostCase host(shape);
 
-    std::vector<float> qkv(static_cast<std::size_t>(rows) * 3 * c);
-    for (int r = 0; r < rows; r++) {
-        for (int i = 0; i < c; i++) {
-            qkv[static_cast<std::size_t>(r) * 3 * c + 0 * c + i] = host.q[static_cast<std::size_t>(r) * c + i];
-            qkv[static_cast<std::size_t>(r) * 3 * c + 1 * c + i] = host.k[static_cast<std::size_t>(r) * c + i];
-            qkv[static_cast<std::size_t>(r) * 3 * c + 2 * c + i] = host.v[static_cast<std::size_t>(r) * c + i];
+    // Row r of the interleaved buffer is [q_r | k_r | v_r].
+    std::vector<float> qkv(static_cast<std::size_t>(rows) * 3 * channels);
+    for (int row = 0; row < rows; row++) {
+        const std::size_t qkv_row = static_cast<std::size_t>(row) * 3 * channels;
+        const std::size_t tensor_row = static_cast<std::size_t>(row) * channels;
+        for (int channel = 0; channel < channels; channel++) {
+            qkv[qkv_row + 0 * channels + channel] = host.q[tensor_row + channel];
+            qkv[qkv_row + 1 * channels + channel] = host.k[tensor_row + channel];
+            qkv[qkv_row + 2 * channels + channel] = host.v[tensor_row + channel];
         }
     }
 
     DeviceBuffer d_qkv(qkv.size()), d_out(shape.elements());
     d_qkv.upload(qkv);
-    attention_forward_v2(d_out.get(), d_qkv.get(), d_qkv.get() + c, d_qkv.get() + 2 * c,
-                         shape.batch, shape.seq_len, shape.num_heads, shape.head_size, 3 * c, nullptr);
+    attention_forward_v2(d_out.get(), d_qkv.get(), d_qkv.get() + channels, d_qkv.get() + 2 * channels,
+                         shape.batch, shape.seq_len, shape.num_heads, shape.head_size, 3 * channels, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
     const std::vector<float> out = d_out.download();
     EXPECT_TRUE(check_tensor(out.data(), host.expected.data(), shape.elements(), kTolerance,
@@ -274,10 +277,10 @@ TEST(AttentionForwardInputs, EmptyShapeIsNoOp) {
     float *out = d_out.get(), *qkv = d_qkv.get();
 
     const AttentionShape empty_shapes[] = {{0, 4, 1, 64}, {1, 0, 1, 64}, {1, 4, 0, 64}, {1, 4, 1, 0}};
-    for (const AttentionShape &s : empty_shapes) {
+    for (const AttentionShape &shape : empty_shapes) {
         for (const int version : {1, 2})
-            attention_forward(version, out, qkv, qkv, qkv, s.batch, s.seq_len, s.num_heads, s.head_size);
-        attention_forward_v2(out, qkv, qkv, qkv, s.batch, s.seq_len, s.num_heads, s.head_size, 64, nullptr);
+            attention_forward(version, out, qkv, qkv, qkv, shape.batch, shape.seq_len, shape.num_heads, shape.head_size);
+        attention_forward_v2(out, qkv, qkv, qkv, shape.batch, shape.seq_len, shape.num_heads, shape.head_size, 64, nullptr);
     }
     EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     EXPECT_EQ(cudaGetLastError(), cudaSuccess);
@@ -329,14 +332,14 @@ INSTANTIATE_TEST_SUITE_P(
         AttentionShape{2, 37, 4, 64},    // 296 threads: smaller than one block per SM
         AttentionShape{16, 256, 12, 64}),// 49,152 threads: enough blocks for the occupancy maximum
     [](const ::testing::TestParamInfo<AttentionShape> &info) {
-        const AttentionShape &s = info.param;
-        return "B" + std::to_string(s.batch) + "_T" + std::to_string(s.seq_len) +
-               "_NH" + std::to_string(s.num_heads) + "_HS" + std::to_string(s.head_size);
+        const AttentionShape &shape = info.param;
+        return "B" + std::to_string(shape.batch) + "_T" + std::to_string(shape.seq_len) +
+               "_NH" + std::to_string(shape.num_heads) + "_HS" + std::to_string(shape.head_size);
     });
 
 // ---------------------------------------------------------------------------
-// block_size_for_grid() is a pure function, so it is tested with fixed inputs
-// (an RTX 3060 has 28 SMs; the occupancy API returns 768 for attention V1).
+// block_size_for_grid() is a pure function, so it is tested with fixed inputs:
+// a device with 28 SMs and an occupancy maximum of 768 threads per block.
 // ---------------------------------------------------------------------------
 
 /** Reference shape: 4,096 threads on 28 SMs -> 64-thread blocks (64 blocks, >= 2 per SM). */

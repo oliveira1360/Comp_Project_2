@@ -5,35 +5,41 @@
 #include "project.h"
 #include "launch_config.h"
 
+/** GELU with GPT-2's tanh approximation: 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))). */
 __device__ static float gelu(float x) {
     return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
 }
 
 
+/** V1: one thread per element. */
 __global__ static void gelu_forward_kernel(float* out, const float* inp, int N) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= N) return;
-    out[i] = gelu(inp[i]);
+    const int element = blockIdx.x * blockDim.x + threadIdx.x;
+    if (element >= N) return;
+    out[element] = gelu(inp[element]);
 }
 
 
+/**
+ * V2: one float4 (four consecutive elements) per thread, read and written with
+ * a single 16-byte load and store. Needs 16-byte aligned `inp` and `out`.
+ */
 __global__ static void gelu_forward_kernel_v2(float* out, const float* inp, int N) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;   // index in float4 units
-    const int n4 = N / 4;                                  // number of complete float4s
+    const int float4_index = blockIdx.x * blockDim.x + threadIdx.x;
+    const int float4_count = N / 4;                        // complete float4s in the input
 
-    if (i < n4) {
-        const float4 x = reinterpret_cast<const float4*>(inp)[i];   // one 16-byte load
-        float4 y;
-        y.x = gelu(x.x);
-        y.y = gelu(x.y);
-        y.z = gelu(x.z);
-        y.w = gelu(x.w);
-        reinterpret_cast<float4*>(out)[i] = y;                      // one 16-byte store
+    if (float4_index < float4_count) {
+        const float4 in4 = reinterpret_cast<const float4*>(inp)[float4_index];
+        float4 out4;
+        out4.x = gelu(in4.x);
+        out4.y = gelu(in4.y);
+        out4.z = gelu(in4.z);
+        out4.w = gelu(in4.w);
+        reinterpret_cast<float4*>(out)[float4_index] = out4;
     }
 
     // Tail: the last N % 4 elements do not fill a float4; the first threads handle them one by one.
-    const int tail = n4 * 4 + i;
-    if (i < N % 4) out[tail] = gelu(inp[tail]);
+    const int tail_element = float4_count * 4 + float4_index;
+    if (float4_index < N % 4) out[tail_element] = gelu(inp[tail_element]);
 }
 
 
@@ -59,8 +65,8 @@ void gelu_forward(const int version, float* d_out, const float* d_inp,
                 std::exit(1);
             }
             static const int block = occupancy_block_size(gelu_forward_kernel_v2);
-            const int threads = (N + 3) / 4;                   // one thread per float4 (rounded up)
-            const int grid = (threads + block - 1) / block;
+            const int thread_count = (N + 3) / 4;              // one thread per float4 (rounded up)
+            const int grid = (thread_count + block - 1) / block;
             gelu_forward_kernel_v2<<<grid, block, 0, stream>>>(d_out, d_inp, N);
             break;
         }

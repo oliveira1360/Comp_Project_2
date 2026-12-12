@@ -115,25 +115,25 @@ Every version runs in three configurations: all base kernels; base kernels with 
 Phase~3; and the best version of every kernel (attention V2, LayerNorm V3, GELU V2, residual V2, and a
 \texttt{float4} fused residual+LayerNorm in V3--V7).
 
-\begin{figure*}[t]
+\begin{figure}[t]
 \centering
 \begin{tikzpicture}
-\begin{axis}[ybar, bar width=9pt, width=0.95\textwidth, height=4.2cm,
-  ylabel={ms / forward pass}, ymin=0, ymax=4.3,
-  symbolic x coords={V0,V1,V2,V3,V4,V5,V6,V7}, xtick=data,
-  enlarge x limits=0.08, legend style={at={(0.5,1.02)},anchor=south,legend columns=3},
-  legend image code/.code={\draw[#1,draw=none] (0cm,-0.1cm) rectangle (0.3cm,0.1cm);},
-  nodes near coords, nodes near coords style={font=\tiny,rotate=90,anchor=west,/pgf/number format/fixed,/pgf/number format/fixed zerofill,/pgf/number format/precision=2}]
-\addplot[fill=naive,draw=none] coordinates {(V0,3.085)(V1,3.159)(V2,3.170)(V3,3.089)(V4,3.125)(V5,2.778)(V6,2.770)(V7,3.001)};
-\addplot[fill=tiled!45,draw=none] coordinates {(V0,0.614)(V1,0.697)(V2,0.709)(V3,0.630)(V4,0.633)(V5,0.505)(V6,0.492)(V7,0.536)};
-\addplot[fill=tiled,draw=none] coordinates {(V0,0.460)(V1,0.544)(V2,0.547)(V3,0.544)(V4,0.585)(V5,0.447)(V6,0.439)(V7,0.459)};
-\legend{base kernels, base kernels + tiled attention, best kernels}
+\begin{axis}[ybar, bar width=12pt, width=\columnwidth, height=4.4cm,
+  ylabel={ms / forward pass}, ymin=0, ymax=0.95,
+  symbolic x coords={V0,V1,V2,V3,V4,V5,V6,V7}, xtick={V0,V1,V2,V3,V4,V5,V6,V7}, enlarge x limits=0.08,
+  bar shift=0pt, point meta=explicit symbolic, nodes near coords,
+  nodes near coords style={font=\tiny,rotate=90,anchor=west}]
+\addplot[fill=naive,draw=none] coordinates {(V0,0.460)[0.460]};
+\addplot[fill=tiled!45,draw=none] coordinates {(V1,0.544)[0.544 (+18\,\%)] (V2,0.547)[0.547 (+19\,\%)]
+  (V3,0.544)[0.544 (+18\,\%)] (V4,0.585)[0.585 (+27\,\%)] (V5,0.447)[0.447 ($-3$\,\%)] (V7,0.459)[0.459 (0\,\%)]};
+\addplot[fill=tiled,draw=none] coordinates {(V6,0.439)[0.439 ($-5$\,\%)]};
 \end{axis}
 \end{tikzpicture}
-\caption{Time per forward pass of each pipeline version in its three configurations (mean of 7 runs $\times$
-200 passes). The CPU reference takes \SI{536}{ms}.}
+\caption{All pipeline versions with the best version of every kernel (attention V2, LayerNorm V3, GELU V2,
+residual V2), mean of 7 runs $\times$ 200 passes. In brackets: change vs.\ V0. With the base kernels the same
+versions take 2.77--3.17\,ms; the CPU reference takes \SI{536}{ms}.}
 \label{fig:pipeline}
-\end{figure*}
+\end{figure}
 
 \textbf{With the base kernels} the versions differ little: the best one (V6) is only 11\,\% faster than V0.
 Attention alone takes \SI{2.56}{ms} of the \SI{3.09}{ms} pass (83\,\%), and streams and fewer copies can only act
@@ -155,25 +155,42 @@ slower than V0) still lose, and only the ones that remove work (V5, V6) gain.
 %==============================================================================
 \section{Phase 3 -- Kernel optimization}
 
-\subsection{GELU: vectorized float4 accesses}
-V2 reads and writes one \texttt{float4} per thread, so each thread handles four elements with one load and one
-store. Figure~\ref{fig:gelu} compares it with V1.
+Figure~\ref{fig:kernels} shows every version of every kernel; the next subsections explain each optimization,
+and Section~\ref{sec:summary} lists them all.
 
-\begin{figure}[t]
+\begin{figure*}[t]
 \centering
 \begin{tikzpicture}
-\begin{axis}[xbar, bar width=8pt, width=0.8\columnwidth, height=3.4cm,
-  xlabel={time ($\mu$s)}, xmin=0, xmax=40,
-  symbolic y coords={4 scalar loads,V2 float4,V1}, ytick=data, enlarge y limits=0.3,
-  extra x ticks={23}, extra x tick labels={}, extra x tick style={grid=major,major grid style={cpu,dashed,thick}},
-  point meta=explicit symbolic, nodes near coords, every node near coord/.style={anchor=west,font=\tiny,inner sep=2pt}]
-\addplot[fill=tiled,draw=none] coordinates {(27.1,V1)[27.1] (26.0,V2 float4)[26.0] (30.8,4 scalar loads)[30.8]};
+\begin{axis}[ybar, bar width=11pt, width=\textwidth, height=4.8cm, clip=false,
+  ylabel={time ($\mu$s, log scale)}, ymode=log, log origin=infty, ymin=3, ymax=60000,
+  xmin=0.3, xmax=18.7, xtick={1,2,4,5,7,8,9,10,12,13,14,15,17,18},
+  xticklabels={V1,V2,V1,V2,V1,V2,V3,V4,V1,V2,V3,V4,V1,V2}, xticklabel style={font=\scriptsize},
+  bar shift=0pt, point meta=explicit symbolic, nodes near coords,
+  nodes near coords style={font=\tiny,rotate=90,anchor=west},
+  legend style={at={(0.5,1.03)},anchor=south,legend columns=3,font=\scriptsize},
+  legend image code/.code={\draw[#1,draw=none] (0cm,-0.1cm) rectangle (0.3cm,0.1cm);}]
+\addplot[fill=naive,draw=none] coordinates {(1,27.1)[27.1] (4,36.2)[36.2] (7,89.7)[89.7] (12,146.2)[146.2] (17,2852)[2852]};
+\addplot[fill=tiled!40,draw=none] coordinates {(8,8.06)[8.06 (11.1$\times$)] (10,6.40)[6.40 (14.0$\times$)]
+  (13,10.85)[10.85 (13.5$\times$)] (15,10.05)[10.05 (14.5$\times$)]};
+\addplot[fill=tiled,draw=none] coordinates {(2,26.0)[26.0 (1.04$\times$)] (5,35.5)[35.5 (1.02$\times$)]
+  (9,5.82)[5.82 (15.4$\times$)] (14,9.89)[9.89 (14.8$\times$)] (18,94)[94 (30.3$\times$)]};
+\legend{base version (V1), other optimized versions, best version}
+\node[font=\small\bfseries,anchor=north] at (axis cs:1.5,3) [yshift=-11pt] {GELU};
+\node[font=\small\bfseries,anchor=north] at (axis cs:4.5,3) [yshift=-11pt] {Residual};
+\node[font=\small\bfseries,anchor=north] at (axis cs:8.5,3) [yshift=-11pt] {LayerNorm};
+\node[font=\small\bfseries,anchor=north] at (axis cs:13.5,3) [yshift=-11pt] {Softmax};
+\node[font=\small\bfseries,anchor=north] at (axis cs:17.5,3) [yshift=-11pt] {Attention};
 \end{axis}
 \end{tikzpicture}
-\caption{GELU on $2^{20}$ elements (Nsight Compute). The dashed line (\SI{23}{\micro s}) is the fastest possible time:
-\SI{8.2}{MB} of memory traffic at \SI{360}{GB/s}. V1 and V2 use 85\,\% and 89\,\% of the memory bandwidth.}
-\label{fig:gelu}
-\end{figure}
+\caption{Every version of every kernel (Nsight Compute, median of 5 launches). In brackets: speed-up over V1.
+GELU and residual: $2^{20}$ elements; LayerNorm: $1024\times256$; softmax: $4096\times128$; attention:
+$B=8$, $T=128$, $NH=4$, $HS=64$.}
+\label{fig:kernels}
+\end{figure*}
+
+\subsection{GELU: vectorized float4 accesses}
+V2 reads and writes one \texttt{float4} per thread, so each thread handles four elements with one load and one
+store.
 
 V2 executes 4$\times$ fewer memory instructions (8,192 instead of 32,768 loads) and 24\,\% fewer instructions in total,
 but it is only 4\,\% faster. The reason is that GELU is limited by memory bandwidth, not by instructions: it moves
@@ -193,14 +210,16 @@ Inside a tile, lane $j$ of the warp computes the score of key $j$, and the warp 
 to avoid shared-memory bank conflicts, and tiles after the last query of the block are skipped (causal mask).
 
 \begin{lstlisting}
-for (int k0 = 0; k0 <= last_key; k0 += 32) { // K/V tiles
+for (tile_start = 0; tile_start <= last_key;
+     tile_start += 32) {             // K/V tiles
   __syncthreads();
-  load K[k0..k0+31], V[k0..k0+31] into shared memory;
+  load 32 K and V rows into key_tile, value_tile;
   __syncthreads();
-  score = dot(q, sK[lane]) * scale;   // key k0+lane
-  update running max m, sum l; acc += p_j * sV[j];
+  score = dot(query, key_tile[lane]) * scale;
+  update running_max, running_sum;
+  weighted_values += weight_j * value_tile[j];
 }
-out[t] = acc / l;
+out[query_pos] = weighted_values / running_sum;
 \end{lstlisting}
 
 \begin{figure}[t]
@@ -290,27 +309,7 @@ warp are not coalesced. The optimized versions build on each other:
         and softmax uses the fast \texttt{\_\_expf} and \texttt{\_\_fdividef} intrinsics.
 \end{itemize}
 
-\begin{figure}[t]
-\centering
-\begin{tikzpicture}
-\begin{axis}[ybar, bar width=7pt, width=\columnwidth, height=4.4cm,
-  ylabel={time ($\mu$s, log scale)}, ymode=log, log origin=infty, ymin=2, ymax=1000,
-  symbolic x coords={LayerNorm,Softmax}, xtick=data, enlarge x limits=0.45,
-  legend style={at={(0.5,1.02)},anchor=south,legend columns=4},
-  legend image code/.code={\draw[#1,draw=none] (0cm,-0.1cm) rectangle (0.3cm,0.1cm);},
-  point meta=explicit symbolic, nodes near coords, nodes near coords style={font=\tiny}]
-\addplot[fill=naive,draw=none]    coordinates {(LayerNorm,89.7)[89.7] (Softmax,146.2)[146.2]};
-\addplot[fill=tiled!35,draw=none] coordinates {(LayerNorm,8.06)[8.1] (Softmax,10.85)[10.9]};
-\addplot[fill=tiled,draw=none]    coordinates {(LayerNorm,5.82)[5.8] (Softmax,9.89)[9.9]};
-\addplot[fill=tiled!60!black,draw=none] coordinates {(LayerNorm,6.40)[6.4] (Softmax,10.05)[10.1]};
-\legend{V1,V2,V3,V4}
-\end{axis}
-\end{tikzpicture}
-\caption{LayerNorm ($1024\times256$) and softmax ($4096\times128$) versions (Nsight Compute, median of 5 launches).}
-\label{fig:lnsoftmax}
-\end{figure}
-
-Figure~\ref{fig:lnsoftmax} shows the result. V2 is the big step (11.1$\times$ for LayerNorm, 13.5$\times$ for
+Figure~\ref{fig:kernels} shows the result. V2 is the big step (11.1$\times$ for LayerNorm, 13.5$\times$ for
 softmax): 8 times more blocks keep all SMs busy (active warps go from 8\,\% to 75\,\%) and coalesced accesses raise
 the memory bandwidth used from 4\,\% to 38\,\% (LayerNorm) and from 12\,\% to 79\,\% (softmax). V3 cuts another 28\,\% and
 9\,\% of the time by reading each row once with \texttt{float4}; it is the best version, 15.4$\times$ (LayerNorm) and
@@ -323,6 +322,42 @@ Residual V2 uses \texttt{float4}, like GELU V2, and an occupancy-chosen block si
 (\SI{36.2}{} $\rightarrow$ \SI{35.5}{\micro s}, 2\,\%): V1 already used 91\,\% of the memory bandwidth, and both
 versions move the same \SI{12}{MB}. Its value is inside the pipeline, where the \texttt{float4} version is fused
 with the following LayerNorm so that the sum is not written and read back.
+
+\subsection{Summary of the kernel optimizations}\label{sec:summary}
+Table~\ref{tab:summary} lists every optimization, the version that introduced it and its effect. Each version
+keeps the optimizations of the previous ones; the best version of each kernel is in bold and is the one used in
+the pipeline.
+
+\begin{table}[t]
+\centering\footnotesize
+\caption{Optimizations of each kernel (Nsight Compute times; speed-up over V1 of the same kernel).}
+\label{tab:summary}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}l l p{4.35cm} r r@{}}
+\toprule
+Kernel & Ver. & Optimization & $\mu$s & Speed-up \\
+\midrule
+GELU      & V1 & one thread per element; occupancy-based block size & 27.1 & 1.00$\times$ \\
+          & \textbf{V2} & vectorized memory accesses (\texttt{float4}) & \textbf{26.0} & \textbf{1.04$\times$} \\
+\midrule
+Residual  & V1 & one thread per element & 36.2 & 1.00$\times$ \\
+          & \textbf{V2} & vectorized memory accesses (\texttt{float4}); occupancy-based block size; fused with LayerNorm in the pipeline & \textbf{35.5} & \textbf{1.02$\times$} \\
+\midrule
+LayerNorm & V1 & one thread per row & 89.7 & 1.00$\times$ \\
+          & V2 & one warp per row; coalesced accesses; warp-shuffle tree reduction & 8.06 & 11.1$\times$ \\
+          & \textbf{V3} & \texttt{float4} accesses; row cached in registers (one global read) & \textbf{5.82} & \textbf{15.4$\times$} \\
+          & V4 & single-pass mean and variance ($\sum x$, $\sum x^2$) & 6.40 & 14.0$\times$ \\
+\midrule
+Softmax   & V1 & one thread per row & 146.2 & 1.00$\times$ \\
+          & V2 & one warp per row; coalesced accesses; warp-shuffle max and sum & 10.85 & 13.5$\times$ \\
+          & \textbf{V3} & \texttt{float4} accesses; row cached in registers (single pass over memory) & \textbf{9.89} & \textbf{14.8$\times$} \\
+          & V4 & fast-math intrinsics (\texttt{\_\_expf}, \texttt{\_\_fdividef}) & 10.05 & 14.5$\times$ \\
+\midrule
+Attention & V1 & one thread per query; grid-aware block size & 2852 & 1.00$\times$ \\
+          & \textbf{V2} & shared-memory tiling of K/V; one warp per query; online softmax; padding against bank conflicts; causal tile skipping; \texttt{float4} tile loads; head size as template parameter (loop unrolling) & \textbf{94} & \textbf{30.3$\times$} \\
+\bottomrule
+\end{tabular}
+\end{table}
 
 %==============================================================================
 \section{Conclusions}
