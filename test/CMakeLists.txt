@@ -45,4 +45,12 @@ target_include_directories(block_forward_test PRIVATE ${CMAKE_SOURCE_DIR}/src/as
 target_link_libraries(block_forward_test PRIVATE ${GTEST_BOTH_LIBRARIES} CUDA::cublas)
 add_test(NAME block_forward_test COMMAND block_forward_test)
 
-
+# Attention time vs. sequence length (benchmark, built only on request).
+add_executable(attention_scaling
+        attention_scaling.cu
+        ${CMAKE_SOURCE_DIR}/src/project/attention_forward.cu
+        ${CMAKE_SOURCE_DIR}/src/reference/reference.cpp
+        ${CMAKE_SOURCE_DIR}/src/common/rng.cpp
+        ${CMAKE_SOURCE_DIR}/src/common/check_tensor.cpp
+)
+set_target_properties(attention_scaling PROPERTIES EXCLUDE_FROM_ALL TRUE)
