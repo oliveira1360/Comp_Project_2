@@ -13,6 +13,13 @@
 #include "softmax/softmax_v4.cuh"
 
 void softmax_forward(const int version, float* d_out, const float* d_inp, const int rows, const int C) {
+    if (rows < 0 || C < 0) {
+        std::cerr << "softmax_forward: rows and C must not be negative (got rows="
+                  << rows << ", C=" << C << ")" << std::endl;
+        std::exit(1);
+    }
+    if (rows == 0 || C == 0) return;
+
     switch (version) {
         case 1: {
             softmax_forward_v1(d_out, d_inp, rows, C);

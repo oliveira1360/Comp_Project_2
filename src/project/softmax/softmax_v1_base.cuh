@@ -5,6 +5,7 @@
 
 #include <cmath>
 #include <cuda_runtime.h>
+#include "launch_config.h"
 
 __global__ static void softmax_forward_kernel(float* out, const float* inp, int rows, int C) {
     const int row = blockIdx.x * blockDim.x + threadIdx.x;
@@ -25,8 +26,10 @@ __global__ static void softmax_forward_kernel(float* out, const float* inp, int 
 
 static inline void softmax_forward_v1(float* d_out, const float* d_inp,
                                       const int rows, const int C) {
-    int block = 128;
-    int grid = (rows + block - 1) / block;
+    static const int max_block = occupancy_block_size(softmax_forward_kernel);
+    static const int sm_count = device_sm_count();
+    const int block = block_size_for_grid(max_block, rows, sm_count);
+    const int grid = (rows + block - 1) / block;
     softmax_forward_kernel<<<grid, block>>>(d_out, d_inp, rows, C);
 }
 

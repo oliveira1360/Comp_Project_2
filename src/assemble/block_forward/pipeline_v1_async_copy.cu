@@ -90,11 +90,11 @@ static void free_stream_ctx_v1(const StreamCtxV1 &ctx) {
 
 // Enqueues one forward pass using async D2D copies across sQ, sK, sV.
 // Host never stalls inside this function; all stream dependencies live on GPU.
-static void gpu_forward_v1(int version, AttentionKernel attention, cublasHandle_t cublas,
+static void gpu_forward_v1(const KernelConfig &cfg, cublasHandle_t cublas,
                            const StreamCtxV1 &ctx,
                            const Params &d, const GpuBuffersV1 &b) {
     // 1. Pre-attention LayerNorm and fused QKV projection on Stream 0.
-    layernorm_forward(version, b.ln1_out, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
+    layernorm_forward(cfg.layernorm, b.ln1_out, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS);
     linear_forward_cublas(cublas, b.qkv, b.ln1_out, d.qkv_w, ROWS, C, 3 * C);
 
     // 2. FORK: signal on GPU when b.qkv is ready to be read by sQ, sK, sV.
@@ -123,20 +123,20 @@ static void gpu_forward_v1(int version, AttentionKernel attention, cublasHandle_
     CUDA_CHECK(cudaStreamWaitEvent(STREAM_ZERO, ctx.ev_v, DEFAULT_CUDA_FLAGS));
 
     // 5. Attention, output projection, residual add, and FFN path on Stream 0.
-    attention_forward(static_cast<int>(attention), b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
+    attention_forward(static_cast<int>(cfg.attention), b.attn_out, b.q, b.k, b.v, B, T, NH, HS);
     linear_forward_cublas(cublas, b.attn_proj_out, b.attn_out, d.attn_proj_w, ROWS, C, C);
-    residual_forward(residual_version_for(version), b.resid1, d.x, b.attn_proj_out, ROWS * C);
+    residual_forward(cfg.residual, b.resid1, d.x, b.attn_proj_out, ROWS * C);
 
-    layernorm_forward(version, b.ln2_out, b.resid1, d.ln2_w, d.ln2_b, ROWS, C, EPS);
+    layernorm_forward(cfg.layernorm, b.ln2_out, b.resid1, d.ln2_w, d.ln2_b, ROWS, C, EPS);
     linear_forward_cublas(cublas, b.ffn1_out, b.ln2_out, d.ffn1_w, ROWS, C, FFN);
-    gelu_forward(gelu_version_for(version), b.gelu_out, b.ffn1_out, ROWS * FFN);
+    gelu_forward(cfg.gelu, b.gelu_out, b.ffn1_out, ROWS * FFN);
     linear_forward_cublas(cublas, b.ffn2_out, b.gelu_out, d.ffn2_w, ROWS, FFN, C);
-    residual_forward(residual_version_for(version), b.resid2, b.resid1, b.ffn2_out, ROWS * C);
+    residual_forward(cfg.residual, b.resid2, b.resid1, b.ffn2_out, ROWS * C);
 }
 
 } // namespace
 
-void run_gpu_v1_async_copy(int version, AttentionKernel attention, const Params &h, float *out) {
+void run_gpu_v1_async_copy(const KernelConfig &cfg, const Params &h, float *out) {
     // Untimed setup: copy inputs/weights, allocate buffers, streams, events, cuBLAS.
     Params d = copy_params_to_device(h);
     GpuBuffersV1 b = make_gpu_buffers_v1();
@@ -146,7 +146,7 @@ void run_gpu_v1_async_copy(int version, AttentionKernel attention, const Params 
     PIPELINE_CUBLAS_CHECK(cublasCreate(&cublas));
 
     // Untimed warm-up pass.
-    gpu_forward_v1(version, attention, cublas, ctx, d, b);
+    gpu_forward_v1(cfg, cublas, ctx, d, b);
     CUDA_CHECK(cudaDeviceSynchronize());
 
     // Timed region: Stream 0 joins sQ/sK/sV inside every iteration, so start/stop
@@ -155,14 +155,14 @@ void run_gpu_v1_async_copy(int version, AttentionKernel attention, const Params 
     CUDA_CHECK(cudaEventCreate(&start));
     CUDA_CHECK(cudaEventCreate(&stop));
     CUDA_CHECK(cudaEventRecord(start, STREAM_ZERO));
-    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v1(version, attention, cublas, ctx, d, b);
+    for (int i = 0; i < GPU_REPS; i++) gpu_forward_v1(cfg, cublas, ctx, d, b);
     CUDA_CHECK(cudaEventRecord(stop, STREAM_ZERO));
     CUDA_CHECK(cudaEventSynchronize(stop));
 
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU (kernel v%d, attn v%d, pipeline v1-async_copy): %.4f ms/forward pass (avg over %d)\n",
-           version, static_cast<int>(attention), ms / GPU_REPS, GPU_REPS);
+    printf("GPU (ln v%d, gelu v%d, res v%d, attn v%d, pipeline v1-async_copy): %.4f ms/forward pass (avg over %d)\n",
+           cfg.layernorm, cfg.gelu, cfg.residual, static_cast<int>(cfg.attention), ms / GPU_REPS, GPU_REPS);
 
     // Copy final result back to host for CPU reference validation.
     CUDA_CHECK(cudaMemcpy(out, b.resid2, ROWS * C * sizeof(float), cudaMemcpyDeviceToHost));

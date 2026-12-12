@@ -3,18 +3,18 @@
 # and print a consolidated PASS/FAIL summary.
 #
 # Usage:
-#   ./scripts/run_tests.sh [filter] [gtest_flags...]
+#   ./scripts/cluster/run_tests.sh [filter] [gtest_flags...] [-h|--help]
 #
 # Examples:
-#   ./scripts/run_tests.sh                            # run all 6 test suites
-#   ./scripts/run_tests.sh block_forward              # run only block_forward_test
-#   ./scripts/run_tests.sh attention --gtest_filter='*V2*'
+#   ./scripts/cluster/run_tests.sh                            # run all 6 test suites
+#   ./scripts/cluster/run_tests.sh block_forward              # run only block_forward_test
+#   ./scripts/cluster/run_tests.sh attention --gtest_filter='*V2*'
 
 set -euo pipefail
 
 # Always run from repository root regardless of caller's working directory.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${ROOT_DIR}"
 
 # Optional substring filter (only consumed if first arg is not a --gtest flag).
@@ -61,7 +61,7 @@ fi
 for suite in "${SELECTED[@]}"; do
     if [[ ! -x "${ROOT_DIR}/bin/${suite}" ]]; then
         echo "Error: ${ROOT_DIR}/bin/${suite} not found or not executable." >&2
-        echo "Compile first with: ./scripts/compile.sh check" >&2
+        echo "Compile first with: ./scripts/cluster/compile.sh check" >&2
         exit 1
     fi
 done

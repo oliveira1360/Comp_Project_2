@@ -3,17 +3,17 @@
 # host into the local results/ directory (already ignored by .gitignore).
 #
 # Usage:
-#   ./scripts/fetch_results.sh [ssh_host] [remote_results_dir]
+#   ./scripts/cluster/fetch_results.sh [ssh_host] [remote_results_dir] [-h|--help]
 #
 # Examples:
-#   ./scripts/fetch_results.sh                                          # from cluster-compute (/tmp/...)
-#   ./scripts/fetch_results.sh cluster-profile ~/project/Comp_Project_2/results
+#   ./scripts/cluster/fetch_results.sh                                          # from cluster-compute
+#   ./scripts/cluster/fetch_results.sh cluster-profile /tmp/tmp.tPWc2T0fHG/Comp_Project_2/results
 
 set -euo pipefail
 
 # Always resolve local destination relative to repository root.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 LOCAL_DIR="${ROOT_DIR}/results"
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
@@ -21,8 +21,8 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     exit 0
 fi
 
-SSH_HOST="${1:-cluster-compute}"
-REMOTE_DIR="${2:-/tmp/tmp.sKjJayWUua/Comp_Project_2/results}"
+SSH_HOST="${1:-cluster-profile}"
+REMOTE_DIR="${2:-/tmp/tmp.tPWc2T0fHG/Comp_Project_2/results}"
 
 mkdir -p "${LOCAL_DIR}"
 

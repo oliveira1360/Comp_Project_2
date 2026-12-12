@@ -6,8 +6,8 @@
 
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
 #include <cuda_runtime.h>
+#include "launch_config.h"
 #include "softmax_v2.cuh"
 
 __global__ static void softmax_forward_kernel_v3(float* out, const float* inp,
@@ -51,17 +51,17 @@ __global__ static void softmax_forward_kernel_v3(float* out, const float* inp,
 static inline void softmax_forward_v3(float* d_out, const float* d_inp,
                                       const int rows, const int C) {
     // Fast path requires C % 4 == 0, C <= 128 (1 float4/lane), and 16-byte alignment.
-    const bool aligned16 =
-        (reinterpret_cast<std::uintptr_t>(d_inp) % 16 == 0) &&
-        (reinterpret_cast<std::uintptr_t>(d_out) % 16 == 0);
+    const bool aligned16 = is_float4_aligned(d_inp) && is_float4_aligned(d_out);
 
     if (C % 4 != 0 || C > 128 || !aligned16) {
         softmax_forward_v2(d_out, d_inp, rows, C);
         return;
     }
 
-    constexpr int warps_per_block = 4; // 128 threads/block -> 1024 blocks for rows=4096
-    constexpr int block = warps_per_block * 32;
+    static const int max_block = occupancy_block_size(softmax_forward_kernel_v3);
+    static const int sm_count = device_sm_count();
+    const int block = block_size_for_grid(max_block, rows * kWarpSize, sm_count);
+    const int warps_per_block = block / kWarpSize;
     const int grid = (rows + warps_per_block - 1) / warps_per_block;
     softmax_forward_kernel_v3<<<grid, block>>>(d_out, d_inp, rows, C);
 }

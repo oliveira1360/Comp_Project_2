@@ -3,16 +3,16 @@
 # for block_forward pipeline versions (V0..V7).
 #
 # Usage:
-#   ./scripts/bench_pipeline.sh [--kernel-version N] [--attention-version 1|2|all] [--runs R]
-#                               [--skip-nvprof] [--skip-metrics] [--nvvp] [--only-check]
+#   ./scripts/cluster/bench_pipeline.sh [--kernel-version N] [--attention-version 1|2|all] [--runs R]
+#                                       [--skip-nvprof] [--skip-metrics] [--nvvp] [--only-check] [-h|--help]
 #
 # Examples:
-#   ./scripts/bench_pipeline.sh                           # kernel v1, attn v1, 3 runs, nvprof
-#   ./scripts/bench_pipeline.sh -a all --skip-metrics     # kernel v1, attn v1 + v2, fast nvprof
-#   ./scripts/bench_pipeline.sh -a 2 --skip-metrics       # kernel v1, attn v2 (tiled), fast nvprof
-#   ./scripts/bench_pipeline.sh -a 2 --runs 5 --skip-nvprof
-#   ./scripts/bench_pipeline.sh --nvvp                    # also export .nvvp timeline files
-#   ./scripts/bench_pipeline.sh -a all --only-check       # build with -DCHECK and validate all
+#   ./scripts/cluster/bench_pipeline.sh                           # kernel v1, attn v1, 3 runs, nvprof
+#   ./scripts/cluster/bench_pipeline.sh -a all --skip-metrics     # kernel v1, attn v1 + v2, fast nvprof
+#   ./scripts/cluster/bench_pipeline.sh -k 3 -a 2 --skip-metrics  # best kernels (LN V3 + attn V2), fast nvprof
+#   ./scripts/cluster/bench_pipeline.sh -k 3 -a 2 --runs 5 --skip-nvprof
+#   ./scripts/cluster/bench_pipeline.sh --nvvp                    # also export .nvvp timeline files
+#   ./scripts/cluster/bench_pipeline.sh -a all --only-check       # build with -DCHECK and validate all
 
 # Exit immediately on command failure (-e), undefined variable (-u), or pipe error.
 set -euo pipefail
@@ -21,7 +21,7 @@ export LC_ALL=C
 
 # Resolve the repository root relative to this script so it works from any working directory.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${ROOT_DIR}"
 
 # Default CLI configuration and list of pipeline versions to evaluate.

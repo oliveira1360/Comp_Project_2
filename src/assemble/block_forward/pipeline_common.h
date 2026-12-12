@@ -122,12 +122,29 @@ void layernorm_forward(int version, float *d_out, const float *d_inp,
 static inline int gelu_version_for(int version) { return (version >= 2) ? 2 : 1; }
 static inline int residual_version_for(int version) { return (version >= 2) ? 2 : 1; }
 
+// Per-op kernel version configuration for pipeline runs and isolated ablation benchmarks.
+struct KernelConfig {
+    int layernorm = 1;  // 1..4
+    int gelu = 1;       // 1..2
+    int residual = 1;   // 1..2
+    AttentionKernel attention = AttentionKernel::Naive; // 1=Naive, 2=Tiled
+
+    static KernelConfig from_version(int version, AttentionKernel attn) {
+        return KernelConfig{
+            version,
+            gelu_version_for(version),
+            residual_version_for(version),
+            attn
+        };
+    }
+};
+
 // Shared pipeline-specific kernels (defined once in pipeline_kernels.cu).
 void fused_residual_layernorm_forward(float *resid_out, float *ln_out,
                                       const float *a, const float *b,
                                       const float *weight, const float *bias,
                                       int rows, int channels, float eps,
-                                      int block_size, cudaStream_t stream);
+                                      cudaStream_t stream);
 void attention_strided_qkv_naive_forward(float *out, const float *qkv,
                                          int batch, int seq_len,
                                          int num_heads, int head_size,
@@ -136,13 +153,39 @@ void attention_strided_qkv_naive_forward(float *out, const float *qkv,
 // Pipeline version entry points. Each copies inputs/weights to the GPU, runs one
 // untimed warm-up pass, times GPU_REPS forward passes with cudaEvents, and
 // copies the final [ROWS, C] output back to host `out`.
-void run_gpu_v0_base(int version, AttentionKernel attention, const Params &h, float *out);
-void run_gpu_v1_async_copy(int version, AttentionKernel attention, const Params &h, float *out);
-void run_gpu_v2_qkv_streams(int version, AttentionKernel attention, const Params &h, float *out);
-void run_gpu_v3_fused(int version, AttentionKernel attention, const Params &h, float *out);
-void run_gpu_v4_mem_reuse(int version, AttentionKernel attention, const Params &h, float *out);
-void run_gpu_v5_strided_qkv(int version, AttentionKernel attention, const Params &h, float *out);
-void run_gpu_v6_cuda_graph(int version, AttentionKernel attention, const Params &h, float *out);
-void run_gpu_v7_batch_streams(int version, AttentionKernel attention, const Params &h, float *out);
+void run_gpu_v0_base(const KernelConfig &cfg, const Params &h, float *out);
+void run_gpu_v1_async_copy(const KernelConfig &cfg, const Params &h, float *out);
+void run_gpu_v2_qkv_streams(const KernelConfig &cfg, const Params &h, float *out);
+void run_gpu_v3_fused(const KernelConfig &cfg, const Params &h, float *out);
+void run_gpu_v4_mem_reuse(const KernelConfig &cfg, const Params &h, float *out);
+void run_gpu_v5_strided_qkv(const KernelConfig &cfg, const Params &h, float *out);
+void run_gpu_v6_cuda_graph(const KernelConfig &cfg, const Params &h, float *out);
+void run_gpu_v7_batch_streams(const KernelConfig &cfg, const Params &h, float *out);
+
+// Backwards-compatible overloads preserving (int version, AttentionKernel) callers.
+static inline void run_gpu_v0_base(int version, AttentionKernel attention, const Params &h, float *out) {
+    run_gpu_v0_base(KernelConfig::from_version(version, attention), h, out);
+}
+static inline void run_gpu_v1_async_copy(int version, AttentionKernel attention, const Params &h, float *out) {
+    run_gpu_v1_async_copy(KernelConfig::from_version(version, attention), h, out);
+}
+static inline void run_gpu_v2_qkv_streams(int version, AttentionKernel attention, const Params &h, float *out) {
+    run_gpu_v2_qkv_streams(KernelConfig::from_version(version, attention), h, out);
+}
+static inline void run_gpu_v3_fused(int version, AttentionKernel attention, const Params &h, float *out) {
+    run_gpu_v3_fused(KernelConfig::from_version(version, attention), h, out);
+}
+static inline void run_gpu_v4_mem_reuse(int version, AttentionKernel attention, const Params &h, float *out) {
+    run_gpu_v4_mem_reuse(KernelConfig::from_version(version, attention), h, out);
+}
+static inline void run_gpu_v5_strided_qkv(int version, AttentionKernel attention, const Params &h, float *out) {
+    run_gpu_v5_strided_qkv(KernelConfig::from_version(version, attention), h, out);
+}
+static inline void run_gpu_v6_cuda_graph(int version, AttentionKernel attention, const Params &h, float *out) {
+    run_gpu_v6_cuda_graph(KernelConfig::from_version(version, attention), h, out);
+}
+static inline void run_gpu_v7_batch_streams(int version, AttentionKernel attention, const Params &h, float *out) {
+    run_gpu_v7_batch_streams(KernelConfig::from_version(version, attention), h, out);
+}
 
 #endif // COMPAR2627_PIPELINE_COMMON_H

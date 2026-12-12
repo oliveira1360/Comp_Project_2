@@ -5,10 +5,11 @@
     NVIDIA GPU, then prints a summary table and saves it as CSV.
 
 .EXAMPLE
-    .\scripts\run_all.ps1                 # build + run everything 3 times
-    .\scripts\run_all.ps1 -Runs 10        # 10 runs per test (more stable averages)
-    .\scripts\run_all.ps1 -SkipBuild      # only run (uses the existing bin\*.exe)
-    .\scripts\run_all.ps1 -Filter attention   # only tests whose exe name matches
+    .\scripts\local\run_all.ps1                 # build + run everything 3 times
+    .\scripts\local\run_all.ps1 -Runs 10        # 10 runs per test (more stable averages)
+    .\scripts\local\run_all.ps1 -SkipBuild      # only run (uses the existing bin\*.exe)
+    .\scripts\local\run_all.ps1 -Filter attention   # only tests whose exe name matches
+    .\scripts\local\run_all.ps1 -h              # show this help message
 
 .NOTES
     Windows only. Needs: CUDA Toolkit, Visual Studio with "Desktop development with C++".
@@ -18,11 +19,18 @@
 param(
     [int]$Runs = 3,
     [switch]$SkipBuild,
-    [string]$Filter = ""
+    [string]$Filter = "",
+    [Alias("h")]
+    [switch]$Help
 )
 
+if ($Help) {
+    Get-Help $MyInvocation.MyCommand.Path -Detailed
+    exit 0
+}
+
 $ErrorActionPreference = "Stop"
-$Root   = Split-Path -Parent $PSScriptRoot
+$Root   = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $BinDir = Join-Path $Root "bin"
 $BuildDir = Join-Path $Root "build"
 

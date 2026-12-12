@@ -49,15 +49,15 @@ void free_gpu_buffers_v6(const GpuBuffersV6 &b) {
 
 // Enqueues all 9 forward-pass operations onto `stream` (used both for the
 // pre-capture warm-up and inside cudaStreamBeginCapture/EndCapture).
-void enqueue_v6_ops(int version, AttentionKernel attention,
-                           cublasHandle_t cublas, cudaStream_t stream,
-                           const Params &d, const GpuBuffersV6 &b) {
+void enqueue_v6_ops(const KernelConfig &cfg,
+                    cublasHandle_t cublas, cudaStream_t stream,
+                    const Params &d, const GpuBuffersV6 &b) {
     // 1. LN1 (d.x -> b.tmp_a) and single large QKV GEMM on `stream` (b.tmp_a -> b.qkv [ROWS, 3*C]).
-    layernorm_forward(version, b.tmp_a, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS, stream);
+    layernorm_forward(cfg.layernorm, b.tmp_a, d.x, d.ln1_w, d.ln1_b, ROWS, C, EPS, stream);
     linear_forward_cublas(cublas, b.qkv, b.tmp_a, d.qkv_w, ROWS, C, 3 * C);
 
     // 2. Strided causal self-attention on `stream` (b.qkv -> b.tmp_a).
-    if (attention == AttentionKernel::Tiled) {
+    if (cfg.attention == AttentionKernel::Tiled) {
         attention_forward_v2(b.tmp_a, b.qkv, b.qkv + C, b.qkv + 2 * C, B, T, NH, HS, 3 * C, stream);
     } else {
         attention_strided_qkv_naive_forward(b.tmp_a, b.qkv, B, T, NH, HS, stream);
@@ -67,21 +67,20 @@ void enqueue_v6_ops(int version, AttentionKernel attention,
     linear_forward_cublas(cublas, b.tmp_b, b.tmp_a, d.attn_proj_w, ROWS, C, C);
 
     // 4. Fused Residual 1 + LayerNorm 2 on `stream` -> b.resid1 & b.tmp_a.
-    constexpr int fused_block = 64;
     fused_residual_layernorm_forward(
         b.resid1, b.tmp_a, d.x, b.tmp_b, d.ln2_w, d.ln2_b,
-        ROWS, C, EPS, fused_block, stream);
+        ROWS, C, EPS, stream);
 
-    // 5. FFN1 -> in-place GELU V2 (float4) -> FFN2 -> Residual 2 (final output in b.tmp_a).
+    // 5. FFN1 -> in-place GELU -> FFN2 -> Residual 2 (final output in b.tmp_a).
     linear_forward_cublas(cublas, b.ffn_buf, b.tmp_a, d.ffn1_w, ROWS, C, FFN);
-    gelu_forward(2, b.ffn_buf, b.ffn_buf, ROWS * FFN, stream);
+    gelu_forward(cfg.gelu, b.ffn_buf, b.ffn_buf, ROWS * FFN, stream);
     linear_forward_cublas(cublas, b.tmp_b, b.ffn_buf, d.ffn2_w, ROWS, FFN, C);
-    residual_forward(residual_version_for(version), b.tmp_a, b.resid1, b.tmp_b, ROWS * C, stream);
+    residual_forward(cfg.residual, b.tmp_a, b.resid1, b.tmp_b, ROWS * C, stream);
 }
 
 } // namespace
 
-void run_gpu_v6_cuda_graph(int version, AttentionKernel attention, const Params &h, float *out) {
+void run_gpu_v6_cuda_graph(const KernelConfig &cfg, const Params &h, float *out) {
     // Untimed setup: copy inputs/weights, allocate 5 buffers, create non-blocking mainStream.
     Params d = copy_params_to_device(h);
     GpuBuffersV6 b = make_gpu_buffers_v6();
@@ -95,14 +94,14 @@ void run_gpu_v6_cuda_graph(int version, AttentionKernel attention, const Params 
 
     // Step 1 (untimed warm-up BEFORE capture): ensures cuBLAS completes any lazy
     // internal allocation and occupancy block-size queries finish outside capture.
-    enqueue_v6_ops(version, attention, cublas, main_stream, d, b);
+    enqueue_v6_ops(cfg, cublas, main_stream, d, b);
     CUDA_CHECK(cudaStreamSynchronize(main_stream));
 
     // Step 2 (capture once): record the entire 9-op forward pass into a CUDA Graph.
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t graph_exec = nullptr;
     CUDA_CHECK(cudaStreamBeginCapture(main_stream, cudaStreamCaptureModeGlobal));
-    enqueue_v6_ops(version, attention, cublas, main_stream, d, b);
+    enqueue_v6_ops(cfg, cublas, main_stream, d, b);
     CUDA_CHECK(cudaStreamEndCapture(main_stream, &graph));
     // 5-argument signature works identically on CUDA 11.x and CUDA 12.x toolkits.
     CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
@@ -121,8 +120,8 @@ void run_gpu_v6_cuda_graph(int version, AttentionKernel attention, const Params 
 
     float ms = 0.0f;
     CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-    printf("GPU (kernel v%d, attn v%d, pipeline v6-cuda_graph): %.4f ms/forward pass (avg over %d)\n",
-           version, static_cast<int>(attention), ms / GPU_REPS, GPU_REPS);
+    printf("GPU (ln v%d, gelu v%d, res v%d, attn v%d, pipeline v6-cuda_graph): %.4f ms/forward pass (avg over %d)\n",
+           cfg.layernorm, cfg.gelu, cfg.residual, static_cast<int>(cfg.attention), ms / GPU_REPS, GPU_REPS);
 
     // Copy final output (b.tmp_a) back to host for CPU reference validation.
     CUDA_CHECK(cudaMemcpy(out, b.tmp_a, ROWS * C * sizeof(float), cudaMemcpyDeviceToHost));

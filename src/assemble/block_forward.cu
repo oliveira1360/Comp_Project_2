@@ -127,24 +127,59 @@ static void cpu_forward(const Params &h, float *out) {
     for (float *p: all) std::free(p);
 }
 
-static void usage(const char *prog) {
-    std::cerr << "Usage: " << prog << " [kernel_version] [gpu|cpu] [pipeline_version] [attention_version]" << std::endl;
-    std::cerr << "  pipeline_version: 0=base (default), 1=async_copy, 2=qkv_streams, 3=fused,\n"
-              << "                    4=mem_reuse, 5=strided_qkv, 6=cuda_graph, 7=batch_streams"
-              << std::endl;
-    std::exit(1);
+static void usage(const char *prog, int exit_code = 1) {
+    std::ostream &os = (exit_code == 0) ? std::cout : std::cerr;
+    os << "Usage: " << prog
+       << " [kernel_version] [gpu|cpu] [pipeline_version] [attention_version]"
+       << " [--ln V] [--gelu V] [--res V] [--attn 1|2] [-h|--help]\n"
+       << "  kernel_version    default version for all non-attention ops (1..4, default 1)\n"
+       << "  pipeline_version  0=base (default), 1=async_copy, 2=qkv_streams, 3=fused,\n"
+       << "                    4=mem_reuse, 5=strided_qkv, 6=cuda_graph, 7=batch_streams\n"
+       << "  attention_version 1=naive (default), 2=tiled\n"
+       << "  --ln/--gelu/--res/--attn  optional per-op version overrides for ablation studies\n";
+    std::exit(exit_code);
 }
 
 int main(int argc, char **argv) {
-    if (argc > 5) usage(argv[0]);
-    const int version = (argc > 1) ? std::stoi(argv[1]) : 1;
-    std::string device = (argc > 2) ? argv[2] : "gpu";
+    int pos_count = 0;
+    std::string pos[4];
+    int ln_override = -1, gelu_override = -1, res_override = -1, attn_override = -1;
+
+    for (int i = 1; i < argc; i++) {
+        const std::string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            usage(argv[0], 0);
+        } else if (arg == "--ln" && i + 1 < argc) {
+            ln_override = std::stoi(argv[++i]);
+        } else if (arg == "--gelu" && i + 1 < argc) {
+            gelu_override = std::stoi(argv[++i]);
+        } else if (arg == "--res" && i + 1 < argc) {
+            res_override = std::stoi(argv[++i]);
+        } else if (arg == "--attn" && i + 1 < argc) {
+            attn_override = std::stoi(argv[++i]);
+        } else if (!arg.empty() && arg[0] == '-') {
+            usage(argv[0]);
+        } else if (pos_count < 4) {
+            pos[pos_count++] = arg;
+        } else {
+            usage(argv[0]);
+        }
+    }
+
+    const int version = (pos_count > 0) ? std::stoi(pos[0]) : 1;
+    std::string device = (pos_count > 1) ? pos[1] : "gpu";
     std::transform(device.begin(), device.end(), device.begin(), ::tolower);
     if (device != "gpu" && device != "cpu") usage(argv[0]);
-    const int pipeline_version = (argc > 3) ? std::stoi(argv[3]) : 0;
-    const int attention_arg = (argc > 4) ? std::stoi(argv[4]) : 1;
+    const int pipeline_version = (pos_count > 2) ? std::stoi(pos[2]) : 0;
+    const int attention_arg = (attn_override != -1) ? attn_override
+                                                    : ((pos_count > 3) ? std::stoi(pos[3]) : 1);
     if (attention_arg != 1 && attention_arg != 2) usage(argv[0]);
     const auto attention = static_cast<AttentionKernel>(attention_arg);
+
+    KernelConfig cfg = KernelConfig::from_version(version, attention);
+    if (ln_override != -1) cfg.layernorm = ln_override;
+    if (gelu_override != -1) cfg.gelu = gelu_override;
+    if (res_override != -1) cfg.residual = res_override;
 
     // Keep the pipeline inputs reproducible; the fixed seed is intentional.
     std::srand(1234); // NOLINT(cert-msc51-cpp)
@@ -163,28 +198,28 @@ int main(int argc, char **argv) {
         float *gpu_out = host_alloc(ROWS * C);
         switch (pipeline_version) {
             case 0:
-                run_gpu_v0_base(version, attention, h, gpu_out);
+                run_gpu_v0_base(cfg, h, gpu_out);
                 break;
             case 1:
-                run_gpu_v1_async_copy(version, attention, h, gpu_out);
+                run_gpu_v1_async_copy(cfg, h, gpu_out);
                 break;
             case 2:
-                run_gpu_v2_qkv_streams(version, attention, h, gpu_out);
+                run_gpu_v2_qkv_streams(cfg, h, gpu_out);
                 break;
             case 3:
-                run_gpu_v3_fused(version, attention, h, gpu_out);
+                run_gpu_v3_fused(cfg, h, gpu_out);
                 break;
             case 4:
-                run_gpu_v4_mem_reuse(version, attention, h, gpu_out);
+                run_gpu_v4_mem_reuse(cfg, h, gpu_out);
                 break;
             case 5:
-                run_gpu_v5_strided_qkv(version, attention, h, gpu_out);
+                run_gpu_v5_strided_qkv(cfg, h, gpu_out);
                 break;
             case 6:
-                run_gpu_v6_cuda_graph(version, attention, h, gpu_out);
+                run_gpu_v6_cuda_graph(cfg, h, gpu_out);
                 break;
             case 7:
-                run_gpu_v7_batch_streams(version, attention, h, gpu_out);
+                run_gpu_v7_batch_streams(cfg, h, gpu_out);
                 break;
             default:
                 std::cerr << "Unknown pipeline version " << pipeline_version << std::endl;

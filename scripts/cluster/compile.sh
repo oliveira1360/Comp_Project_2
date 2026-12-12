@@ -2,7 +2,7 @@
 # Configure and compile all CUDA kernel tests, block_forward_test, and block_forward.
 #
 # Usage:
-#   ./scripts/compile.sh [check|release]
+#   ./scripts/cluster/compile.sh [check|release] [-h|--help]
 #
 # Modes:
 #   check   (default) Release optimization (-O3) with -DCHECK enabled (build-check/).
@@ -14,7 +14,7 @@ set -euo pipefail
 
 # Always run from repository root regardless of caller's working directory.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${ROOT_DIR}"
 
 MODE="${1:-check}"
